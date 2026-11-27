@@ -14,8 +14,12 @@
 //   - at each period's end the service sends the dropped spans still uncounted as a count record (a span of its own with
 //     slobudget.count_record, the period and slobudget.dropped_before; the agent counts it and drops it), so that a quiet
 //     service's drops reach the agent in their period;
-//   - the plan coin is compared with the rate times a headroom of 1.10 (the agent applies the exact rate with the same
-//     coin, so the kept set does not change; the headroom covers a rate that rose since the filter's table).
+//   - the plan coin is compared with the rate times a headroom of 1.20 (the agent applies the exact rate with the same
+//     coin, so the kept set does not change; the headroom covers a rate that rose since the filter's table);
+//   - the coin is the span id's (plan_coin span | hash) or the trace id's (trace_hash: a sampled request keeps its
+//     ordinary spans together), as the agent's poll says;
+//   - a server span with client children is an interior checkpoint of the path bridge: it is always exported, so that the
+//     agent can keep it or, when the request has a kept span elsewhere, export it reduced as a record.
 //
 // With the filter on, every draw of the agent is a function of the span id too (slobudget coin_source: span).
 //
@@ -40,16 +44,20 @@ const (
 	CountSpanName    = "slobudget.count"          // the record's span name
 
 	// RateHeadroom: the plan coin passes under rate x headroom (the agent decides at the exact rate with the same coin).
-	RateHeadroom = 1.10 // 2026-11-26: raised from 1.05 (the proof on the 100 % exports still dropped kept spans at 1.05)
+	RateHeadroom = 1.20 // 2026-11-27: 1.20 (the user's change set); 2026-11-26: 1.10; before: 1.05
+	// ThresholdSlack: the outlier test passes spans over (1 - slack) x b, so that a threshold one period stale and up to that
+	// much above the agent's never drops a span the agent flags (2026-11-26; the agent tests at b itself).
+	ThresholdSlack = 0.03
 )
 
 // Poll is what the agent serves at /slobudget/sdk when the filter is on (a superset of the issuer's).
 type Poll struct {
-	Version int                                      `json:"version"`
-	Period  int64                                    `json:"period"`
-	PeriodS float64                                  `json:"period_s"` // the period length, s (the count records' clock)
-	BTable  map[string]map[string]map[string]float64 `json:"btable"`   // route -> class -> service -> b (s)
-	PlanP   map[string]float64                       `json:"plan_p"`   // service -> ordinary-span rate
+	Version  int                                      `json:"version"`
+	Period   int64                                    `json:"period"`
+	PeriodS  float64                                  `json:"period_s"`  // the period length, s (the count records' clock)
+	BTable   map[string]map[string]map[string]float64 `json:"btable"`    // route -> class -> service -> b (s)
+	PlanP    map[string]float64                       `json:"plan_p"`    // service -> ordinary-span rate
+	PlanCoin string                                   `json:"plan_coin"` // span | hash (the span id's coin) | trace_hash (the trace id's)
 }
 
 // Interval is a client span's [start, end) in unix ns.
@@ -109,13 +117,14 @@ type CountRecord struct {
 type Stats struct {
 	Roots, Clients, ClientsDropped, Servers, Exported, Errors, Outliers, Plan, NoArrival, NoThreshold, Dropped int64
 	CountRecords                                                                                               int64         // period-end records sent
+	Interior                                                                                                   int64         // interior checkpoints exported for the agent that no test selected
 	Staleness                                                                                                  time.Duration // the newest version's age at the last decision
 }
 
 // Decision says whether to export a server span and what to stamp on it.
 type Decision struct {
 	Export     bool
-	Reason     string // root | error | outlier | plan | no_arrival | no_threshold | client_plan | dropped
+	Reason     string // root | error | outlier | plan | interior | no_arrival | no_threshold | client_plan | dropped
 	WithinNs   int64  // the within-service latency, ns (server spans with an arrival)
 	Downstream int64  // the union of the span's client spans, ns
 	Dropped    int    // the ordinary spans of the service dropped before this one (stamped on exported server spans)
@@ -199,14 +208,22 @@ func (s *State) threshold(route, class, service string) (float64, bool) {
 	return 0, false
 }
 
+// coin is the plan coin's value for a span: its trace id's under plan_coin trace_hash, else its own id's.
+func (s *State) coin(spanID, traceID uint64) float64 {
+	if s.n > 0 && s.polls[0].PlanCoin == "trace_hash" {
+		return CoinU(traceID)
+	}
+	return CoinU(spanID)
+}
+
 // ClientEnded records a client span of this process for its server span's downstream time, and decides it.
-func (s *State) ClientEnded(spanID, parentID uint64, start, end int64) Decision {
+func (s *State) ClientEnded(spanID, parentID, traceID uint64, start, end int64) Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.stats.Clients++
 	s.clients[parentID] = append(s.clients[parentID], Interval{start, end})
 	p := s.rate(s.Service)
-	if p >= 1.0 || CoinU(spanID) < p {
+	if p >= 1.0 || s.coin(spanID, traceID) < p {
 		s.stats.Exported++
 		return Decision{Export: true, Reason: "client_plan"}
 	}
@@ -216,7 +233,7 @@ func (s *State) ClientEnded(spanID, parentID uint64, start, end int64) Decision 
 }
 
 // ServerEnded decides a server span.  arrivalNs is the request's arrival at the pod from the eBPF table (0: no entry).
-func (s *State) ServerEnded(spanID uint64, isRoot bool, route, class string, start, end, arrivalNs int64, isError bool, now time.Time) Decision {
+func (s *State) ServerEnded(spanID, traceID uint64, isRoot bool, route, class string, start, end, arrivalNs int64, isError bool, now time.Time) Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	iv := s.clients[spanID]
@@ -245,15 +262,19 @@ func (s *State) ServerEnded(spanID uint64, isRoot bool, route, class string, sta
 		case !ok:
 			d.Export, d.Reason = true, "no_threshold"
 			s.stats.NoThreshold++
-		case float64(d.WithinNs)/1e9 > b: // no margin: the slack for a threshold one period stale
+		case float64(d.WithinNs)/1e9 > b*(1-ThresholdSlack): // no margin, and the slack for a threshold one period stale
 			d.Export, d.Reason = true, "outlier"
 			s.stats.Outliers++
 		default:
-			if p := s.rate(s.Service); p >= 1.0 || CoinU(spanID) < p {
+			if p := s.rate(s.Service); p >= 1.0 || s.coin(spanID, traceID) < p {
 				d.Export, d.Reason = true, "plan"
 				s.stats.Plan++
 			}
 		}
+	}
+	if !d.Export && len(iv) > 0 { // an interior checkpoint: the agent keeps it or records it
+		d.Export, d.Reason = true, "interior"
+		s.stats.Interior++
 	}
 	if !d.Export {
 		s.stats.Dropped++

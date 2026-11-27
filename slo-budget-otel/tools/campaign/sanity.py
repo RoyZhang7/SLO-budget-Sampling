@@ -113,10 +113,12 @@ def run_checks(rd: str, meta: dict) -> list:
     restarts = [int(x) for x in meta.get("agent_restarts", []) if x.isdigit()]
     if any(restarts):
         probs.append(f"collector container restarts during the run: {meta.get('agent_restarts')}")
-    if meta["scenario"] not in ("steady", "bursty") and not meta.get("fault"):
+    if meta["scenario"] not in ("steady", "bursty", "bursty3") and not meta.get("fault"):
         probs.append("the fault was not recorded")
     if meta["scenario"] == "bursty" and not meta.get("burst"):
         probs.append("the burst was not recorded")
+    if meta["scenario"] == "bursty3" and len(meta.get("bursts") or []) != 3:
+        probs.append(f"bursty3 recorded {len(meta.get('bursts') or [])} of its 3 bursts")
     fl = os.path.join(rd, "fault.log")
     if os.path.exists(fl) and "failed" in open(fl).read():
         probs.append("fault injection failed on some container: " + open(fl).read().strip().replace("\n", " | ")[:300])

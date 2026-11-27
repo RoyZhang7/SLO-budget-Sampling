@@ -53,6 +53,10 @@ const (
 	// counts it into the service's spans and drops it
 	AttrCountRecord = "slobudget.count_record"
 	AttrCountPeriod = "slobudget.count_period"
+	// a record (sampler.records interior_kept): an interior checkpoint of a request with a kept span, exported reduced to its
+	// ids, times and path bridge; not a kept span for the collectors and the evaluation
+	AttrRecord   = "slobudget.record"
+	RecordReason = "ckpt_record"
 )
 
 type interval struct{ start, end float64 }
@@ -126,6 +130,20 @@ type agent struct {
 	heldBytes  int
 
 	arr *arrivalstamp.Stamper // arrival stamps (arrival_table; nil: off)
+
+	// records: dropped interior server spans held for a kept-notice of their trace, the traces known kept (a keep here or
+	// a type-3 notice), the traces this agent has broadcast a kept-notice for, and how many spans are held
+	recHold     map[pcommon.TraceID][]*heldRecord
+	keptAny     map[pcommon.TraceID]time.Time
+	sentKept    map[pcommon.TraceID]time.Time
+	heldRecords int
+}
+
+// heldRecord is a dropped interior span waiting for its trace's kept-notice (a one-span copy).
+type heldRecord struct {
+	td  ptrace.Traces
+	svc string
+	at  time.Time
 }
 
 type decidedSpan struct {
@@ -146,6 +164,11 @@ type agentCounters struct {
 	// (own time overestimated), summed hold time, peak spans and bytes held at once
 	srvHeld, srvLateClients, srvHeldPeak, srvBytesPeak int
 	srvHoldNs                                          int64
+	// per-service budget: keeps the share refused, outliers the miss cutoff refused
+	refusedShare, refusedCutoff int
+	// records: exported (at once: the trace was known kept; late: after a kept-notice), expired unnoticed, the hold's peak,
+	// the bytes of the ones sized (the late ones), kept-notices broadcast
+	records, recordsNow, recordsLate, recordsExpired, recordsHeldPeak, recordsSized, recordBytes, keptNoticesSent int
 }
 
 func newAgent(set processor.Settings, cfg *Config, next consumer.Traces) (*agent, error) {
@@ -171,6 +194,8 @@ func newAgent(set processor.Settings, cfg *Config, next consumer.Traces) (*agent
 		return nil, err
 	}
 	a.s = s
+	a.recHold, a.keptAny, a.sentKept = map[pcommon.TraceID][]*heldRecord{}, map[pcommon.TraceID]time.Time{}, map[pcommon.TraceID]time.Time{}
+	s.EnableShares()            // budget_split volume | equal: the allowances come with the central's first update
 	if cfg.ArrivalTable != "" { // opened in Start
 		a.arr = arrivalstamp.New(cfg.ArrivalTable, set.Logger)
 	}
@@ -190,7 +215,7 @@ func newAgent(set processor.Settings, cfg *Config, next consumer.Traces) (*agent
 func (a *agent) Capabilities() consumer.Capabilities { return consumer.Capabilities{MutatesData: true} }
 
 func (a *agent) Start(ctx context.Context, _ component.Host) error {
-	n, err := newNoticer(a.log, a.cfg.NoticeListen, a.cfg.NoticePeers, a.cfg.NoticePort, a.onNotice, a.onForce)
+	n, err := newNoticer(a.log, a.cfg.NoticeListen, a.cfg.NoticePeers, a.cfg.NoticePort, a.onNotice, a.onForce, a.onKept)
 	if err != nil {
 		return err
 	}
@@ -277,7 +302,7 @@ func (a *agent) request(tid pcommon.TraceID, route, cls string, now time.Time) *
 	r := a.reqs[tid]
 	if r == nil {
 		r = &request{children: map[pcommon.SpanID]*childStats{}, clients: map[pcommon.SpanID][]interval{}}
-		r.st = slobudget.RequestState{Route: route, Class: cls}
+		r.st = slobudget.RequestState{Route: route, Class: cls, TraceID: traceIDToU64(tid)} // the trace coin's input
 		a.s.IssueBudget(&r.st)
 		a.stats.requestsNew++
 		a.reqs[tid] = r
@@ -366,6 +391,7 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 				a.keepAside(rs, ss, span, sp, req, now)
 			}
 			if d.Keep {
+				a.markKept(span.TraceID(), now)
 				attrs.PutDouble(AttrSamplingP, d.P)
 				attrs.PutStr(AttrReason, d.Reason)
 				if d.Reason == "parent" { // a flag reason, as for a server span: pin the root
@@ -405,9 +431,10 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 	a.noteChild(req, parent, d.Keep)
 	if !d.Keep {
 		a.keepAside(rs, ss, span, sp, req, now)
-		return false
+		return a.recordOrHold(rs, ss, span, &sp, req, now) // a record stays in the batch, reduced
 	}
 	a.stamp(span, &sp, d, req)
+	a.markKept(span.TraceID(), now)
 	if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
 		a.notify(span.TraceID(), attrs)
 	}
@@ -499,6 +526,7 @@ func (a *agent) recoverLate(id uint64, now time.Time) bool {
 	if now.Sub(l.at) > a.cfg.KeepParentGrace {
 		return false
 	}
+	a.unholdRecord(l.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)) // the full span wins over its held record
 	d := a.s.ForceKeep(&l.sp, &l.req.st)
 	a.decided[id] = decidedSpan{now, d.Keep}
 	if !d.Keep {
@@ -509,6 +537,7 @@ func (a *agent) recoverLate(id uint64, now time.Time) bool {
 	span := l.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 	a.stamp(span, &l.sp, d, l.req)
 	a.notify(span.TraceID(), span.Attributes())
+	a.markKept(span.TraceID(), now)
 	l.td.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
 	return true
 }
@@ -579,6 +608,10 @@ func (a *agent) countRefusal(d slobudget.Decision) {
 		a.stats.refusedPool++
 	case "budget":
 		a.stats.refusedBudget++
+	case "share":
+		a.stats.refusedShare++
+	case "cutoff":
+		a.stats.refusedCutoff++
 	}
 }
 
@@ -669,11 +702,13 @@ func (a *agent) releaseRoot(tid pcommon.TraceID, p *pendingRoot, flagged bool) {
 	a.afterDecision(p.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0), &p.sp, d, forced, time.Now())
 	a.countRefusal(d)
 	if !d.Keep {
+		a.recordRoot(p, time.Now()) // a dropped root with children is a record candidate, as in the reference
 		return
 	}
 	if flagged {
 		a.stats.rootsPinned++
 	}
+	a.markKept(tid, time.Now())
 	span := p.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 	a.stamp(span, &p.sp, d, p.req)
 	span.Attributes().PutBool(AttrRootPinned, flagged)
@@ -724,9 +759,11 @@ func (a *agent) releaseServer(p *pendingServer, now time.Time) {
 		if a.cfg.Sampler.KeepParent && a.cfg.KeepParentGrace > 0 {
 			a.lateBuf[p.sp.SpanID] = &lateSpan{td: p.td, sp: p.sp, req: p.req, at: now}
 		}
+		a.recordHeld(p, now)
 		return
 	}
 	a.stamp(span, &p.sp, d, p.req)
+	a.markKept(span.TraceID(), now)
 	if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
 		a.notify(span.TraceID(), span.Attributes())
 	}
@@ -790,6 +827,34 @@ func (a *agent) flushLoop(ctx context.Context) {
 					if _, held := a.pending[tid]; !held {
 						delete(a.reqs, tid) // held server spans keep their own *request
 					}
+				}
+			}
+			if a.cfg.RecordHold > 0 { // records: a hold without a kept-notice expires
+				for tid, hs := range a.recHold {
+					keep := hs[:0]
+					for _, h := range hs {
+						if now.Sub(h.at) > a.cfg.RecordHold {
+							a.stats.recordsExpired++
+							a.heldRecords--
+						} else {
+							keep = append(keep, h)
+						}
+					}
+					if len(keep) == 0 {
+						delete(a.recHold, tid)
+					} else {
+						a.recHold[tid] = keep
+					}
+				}
+			}
+			for tid, t := range a.keptAny {
+				if t.Before(cut) {
+					delete(a.keptAny, tid)
+				}
+			}
+			for tid, t := range a.sentKept {
+				if t.Before(cut) {
+					delete(a.sentKept, tid)
 				}
 			}
 			if a.cfg.KeepParentGrace > 0 {
@@ -896,7 +961,7 @@ func (a *agent) periodLoop(ctx context.Context) {
 				zap.Int("roots_held", st.RootsHeld), zap.Int("roots_pinned", st.RootsPinned), zap.Int("notices_sent", sent),
 				zap.Int("notices_recv", recv), zap.Int("notices_unicast", uni), zap.Int("refused_pool", st.RefusedPool), zap.Int("refused_budget", st.RefusedBudget),
 				zap.Int("requests_new", st.RequestsSeen), zap.Int("budget_propagated", st.BudgetPropagated), zap.Int("sdk_polls", st.SDKPolls),
-				zap.Int("count_records", a.stats.countRecords), zap.Int("late_count_records", a.stats.lateCountRecords),
+				zap.Int("count_records", kp.countRecords), zap.Int("late_count_records", kp.lateCountRecords),
 				zap.Int("version", st.Version), zap.Float64("B", a.s.B), zap.Float64("n_need", a.s.NNeed),
 				zap.Int("server_held", kp.srvHeld), zap.Int("server_late_clients", kp.srvLateClients),
 				zap.Float64("server_hold_ms_mean", holdMs(kp)), zap.Int("server_held_peak", kp.srvHeldPeak),
@@ -910,6 +975,21 @@ func (a *agent) periodLoop(ctx context.Context) {
 					zap.Int("force_late_kept", kp.forceLateKept), zap.Int("forced_expired", kp.forcedExpired),
 					zap.Int("force_notices_sent", fs), zap.Int("force_notices_recv", fr))
 			}
+			if a.cfg.Sampler.BudgetSplit != "pool" {
+				a.log.Info("slobudget shares", zap.Int64("period", st.Period), zap.Int("refused_share", kp.refusedShare),
+					zap.Int("refused_cutoff", kp.refusedCutoff), zap.Int("services", len(st.Shares)))
+			}
+			if a.cfg.Sampler.Records != "none" { // the records' own line
+				ks, kr := a.notices.keptCounts()
+				bytesMean := 0.0
+				if kp.recordsSized > 0 {
+					bytesMean = float64(kp.recordBytes) / float64(kp.recordsSized)
+				}
+				a.log.Info("slobudget records", zap.Int64("period", st.Period), zap.Int("records", kp.records), zap.Int("records_now", kp.recordsNow),
+					zap.Int("records_late", kp.recordsLate), zap.Int("records_expired", kp.recordsExpired), zap.Int("records_held_peak", kp.recordsHeldPeak),
+					zap.Float64("record_bytes_mean", bytesMean), zap.Float64("record_cost", st.RecordCost),
+					zap.Int("kept_notices_sent", ks), zap.Int("kept_notices_recv", kr))
+			}
 			if arrived != nil {
 				a.log.Info("slobudget arrival", append([]zap.Field{zap.Int64("period", st.Period)}, arrived...)...)
 			}
@@ -917,7 +997,8 @@ func (a *agent) periodLoop(ctx context.Context) {
 		if a.cfg.PeriodDetailLog {
 			for _, d := range detail {
 				a.log.Info("slobudget service", zap.Int64("period", st.Period), zap.String("service", d.Service), zap.String("b_ms", bString(d.B)),
-					zap.Float64("n_need", nNeed), zap.Int("n_seen", d.NSeen), zap.Int("dropped_n_need", d.CoinDropped), zap.Bool("frozen", d.Frozen))
+					zap.Float64("n_need", nNeed), zap.Int("n_seen", d.NSeen), zap.Int("dropped_n_need", d.CoinDropped), zap.Bool("frozen", d.Frozen),
+					zap.Int("spans_seen", d.SpansSeen))
 			}
 			a.log.Info("slobudget pool", zap.Int64("period", st.Period), zap.String("host", a.host), zap.Float64("pool_full", poolFull),
 				zap.Float64("pool_left", poolLeft))
@@ -934,14 +1015,15 @@ func (a *agent) periodLoop(ctx context.Context) {
 func (a *agent) handleSDK(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	out := struct {
-		Version int                                      `json:"version"`
-		B       float64                                  `json:"b"`
-		Host    string                                   `json:"host"`
-		Period  float64                                  `json:"period_s"`
-		Per     int64                                    `json:"period"`           // the update's period
-		BTable  map[string]map[string]map[string]float64 `json:"btable,omitempty"` // route -> class -> service -> b (s): the in-service filter's thresholds
-		PlanP   map[string]float64                       `json:"plan_p,omitempty"` // service -> ordinary-span rate: its plan coin's rate
-	}{a.version, a.s.B, a.host, a.cfg.Period.Seconds(), a.last.Period, a.last.BTable, a.last.PlanP}
+		Version  int                                      `json:"version"`
+		B        float64                                  `json:"b"`
+		Host     string                                   `json:"host"`
+		Period   float64                                  `json:"period_s"`
+		Per      int64                                    `json:"period"`           // the update's period
+		BTable   map[string]map[string]map[string]float64 `json:"btable,omitempty"` // route -> class -> service -> b (s): the in-service filter's thresholds
+		PlanP    map[string]float64                       `json:"plan_p,omitempty"` // service -> ordinary-span rate: its plan coin's rate
+		PlanCoin string                                   `json:"plan_coin"`        // span | hash | trace_hash: the coin the filter must draw
+	}{a.version, a.s.B, a.host, a.cfg.Period.Seconds(), a.last.Period, a.last.BTable, a.last.PlanP, a.cfg.Sampler.PlanCoin}
 	a.stats.sdkPolls++
 	a.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
@@ -1044,4 +1126,197 @@ func traceIDToU64(id pcommon.TraceID) uint64 {
 		v = v<<8 | uint64(b)
 	}
 	return v
+}
+
+// Records (sampler.records interior_kept).  Called with a.mu held.
+
+// interior says whether a server span is an interior checkpoint: it has client children seen here, or the in-service
+// filter stamped a downstream time on it.
+func (a *agent) interior(span ptrace.Span, req *request) bool {
+	if span.Kind() != ptrace.SpanKindServer { // checkpoints are server spans
+		return false
+	}
+	sid := span.SpanID()
+	if c := req.children[sid]; c != nil && c.seen > 0 {
+		return true
+	}
+	if len(req.clients[sid]) > 0 {
+		return true
+	}
+	if v, ok := span.Attributes().Get(AttrDownstreamUS); ok && v.Int() > 0 {
+		return true
+	}
+	return false
+}
+
+// traceKept: a span of the trace is known kept, here or by a notice (type 1 flags it for the root, type 3 for records).
+func (a *agent) traceKept(tid pcommon.TraceID) bool {
+	if _, ok := a.keptAny[tid]; ok {
+		return true
+	}
+	return a.notices.isFlagged(tid)
+}
+
+// markKept notes a keep of the trace here: once per trace the kept-notice goes to every peer, and the records held for
+// the trace leave.
+func (a *agent) markKept(tid pcommon.TraceID, now time.Time) {
+	if a.cfg.Sampler.Records == "none" {
+		return
+	}
+	a.keptAny[tid] = now
+	if _, sent := a.sentKept[tid]; !sent {
+		a.sentKept[tid] = now
+		a.notices.sendKept(tid)
+		a.stats.keptNoticesSent++
+	}
+	a.releaseRecords(tid)
+}
+
+// onKept honours a peer's kept-notice (type 3): the trace is known kept; its held spans leave as records.
+func (a *agent) onKept(tid [16]byte) {
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.cfg.Sampler.Records == "none" {
+		return
+	}
+	t := pcommon.TraceID(tid)
+	a.keptAny[t] = now
+	a.releaseRecords(t)
+}
+
+// recordOrHold decides the fate of a dropped interior span still in its batch: a record now (the trace is known kept;
+// true: the span stays in the batch, reduced), held for the trace's kept-notice, or nothing.
+func (a *agent) recordOrHold(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrace.Span, sp *slobudget.Span, req *request, now time.Time) bool {
+	if a.cfg.Sampler.Records == "none" || !a.interior(span, req) {
+		return false
+	}
+	tid := span.TraceID()
+	if a.traceKept(tid) {
+		a.makeRecord(span, sp.Service, false)
+		delete(a.lateBuf, sp.SpanID) // a record, so never also a late forced parent
+		return true
+	}
+	if a.cfg.RecordHold <= 0 {
+		return false
+	}
+	td := ptrace.NewTraces()
+	nrs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().CopyTo(nrs.Resource())
+	nss := nrs.ScopeSpans().AppendEmpty()
+	ss.Scope().CopyTo(nss.Scope())
+	span.CopyTo(nss.Spans().AppendEmpty())
+	a.hold(tid, &heldRecord{td: td, svc: sp.Service, at: now})
+	return false
+}
+
+// recordHeld is recordOrHold for a server span released from server_hold and dropped (its copy is p.td; a record takes a
+// copy of its own, so that a late force can still export the full span).
+func (a *agent) recordHeld(p *pendingServer, now time.Time) {
+	span := p.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	if a.cfg.Sampler.Records == "none" || !a.interior(span, p.req) {
+		return
+	}
+	td := ptrace.NewTraces()
+	p.td.CopyTo(td)
+	h := &heldRecord{td: td, svc: p.sp.Service, at: now}
+	if a.traceKept(span.TraceID()) {
+		a.emitRecord(h, false)
+		return
+	}
+	if a.cfg.RecordHold > 0 {
+		a.hold(span.TraceID(), h)
+	}
+}
+
+// recordRoot is recordHeld for a root released from root_hold and dropped: an interior root of a trace known kept leaves as a
+// record now, else it is held for the trace's kept-notice (no copy: a root is never exported late by a force).
+func (a *agent) recordRoot(p *pendingRoot, now time.Time) {
+	span := p.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	if a.cfg.Sampler.Records == "none" || !a.interior(span, p.req) {
+		return
+	}
+	h := &heldRecord{td: p.td, svc: p.sp.Service, at: now}
+	if a.traceKept(span.TraceID()) {
+		a.emitRecord(h, false)
+		return
+	}
+	if a.cfg.RecordHold > 0 {
+		a.hold(span.TraceID(), h)
+	}
+}
+
+// unholdRecord drops the held record of one span (a late force exports it in full instead).
+func (a *agent) unholdRecord(span ptrace.Span) {
+	tid, sid := span.TraceID(), span.SpanID()
+	hs := a.recHold[tid]
+	for i, h := range hs {
+		if h.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0).SpanID() == sid {
+			hs = append(hs[:i], hs[i+1:]...)
+			a.heldRecords--
+			if len(hs) == 0 {
+				delete(a.recHold, tid)
+			} else {
+				a.recHold[tid] = hs
+			}
+			return
+		}
+	}
+}
+
+func (a *agent) hold(tid pcommon.TraceID, h *heldRecord) {
+	a.recHold[tid] = append(a.recHold[tid], h)
+	a.heldRecords++
+	if a.heldRecords > a.stats.recordsHeldPeak {
+		a.stats.recordsHeldPeak = a.heldRecords
+	}
+}
+
+// releaseRecords exports the spans held for a trace as records.
+func (a *agent) releaseRecords(tid pcommon.TraceID) {
+	hs := a.recHold[tid]
+	if len(hs) == 0 {
+		return
+	}
+	delete(a.recHold, tid)
+	a.heldRecords -= len(hs)
+	for _, h := range hs {
+		a.emitRecord(h, true)
+	}
+}
+
+// emitRecord reduces a held copy to a record, sizes it and adds it to the outgoing batch.
+func (a *agent) emitRecord(h *heldRecord, late bool) {
+	span := h.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	delete(a.lateBuf, spanIDToU64(span.SpanID())) // a record, so never also a late forced parent
+	a.makeRecord(span, h.svc, late)
+	var sizer ptrace.ProtoMarshaler
+	a.stats.recordBytes += sizer.TracesSize(h.td)
+	a.stats.recordsSized++
+	h.td.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
+}
+
+// makeRecord turns a span into a record: ids, times, kind, name and status stay; of its attributes only the path bridge
+// (_br, _d) and the request's route and class; no events or links.  It is stamped as a record and charged to its service.
+func (a *agent) makeRecord(span ptrace.Span, svc string, late bool) {
+	attrs := span.Attributes()
+	attrs.RemoveIf(func(k string, _ pcommon.Value) bool {
+		switch k {
+		case AttrBR, "_d", AttrRoot, AttrClass:
+			return false
+		}
+		return true
+	})
+	attrs.PutStr(AttrReason, RecordReason)
+	attrs.PutDouble(AttrSamplingP, 1.0)
+	attrs.PutBool(AttrRecord, true)
+	span.Events().RemoveIf(func(ptrace.SpanEvent) bool { return true })
+	span.Links().RemoveIf(func(ptrace.SpanLink) bool { return true })
+	a.s.ChargeRecord(svc, a.cfg.Sampler.CkptRecordCost)
+	a.stats.records++
+	if late {
+		a.stats.recordsLate++
+	} else {
+		a.stats.recordsNow++
+	}
 }

@@ -83,6 +83,16 @@ def sampler_overrides(arm: str) -> str:
     # threshold smoothing K (table_smooth): unset = the image's default (6 from 2026-11-26 on; earlier images had none, K = 1)
     if os.environ.get("TABLE_SMOOTH"):
         lines += [f"table_smooth: {int(os.environ['TABLE_SMOOTH'])}"]
+    # the change set of 2026-11-27 (CHANGE_SET=1): the plan sample per request, the table indexed by arrival rate and the records
+    # in every SLO-budget arm; the per-service budget (shares by span volume, across + overdraft D 2, the 10 % floor, records
+    # off V*) in the budget arms; threshold-only keeps no budget and differs from ours in that alone; keep-parent charges the
+    # forced parent off V* (the sampler does it under the shares)
+    if os.environ.get("CHANGE_SET") == "1":
+        lines += ["plan_coin: trace_hash", "table_mode: rate", "rate_alpha: 0.1", "records: interior_kept"]
+        if not os.environ.get("TABLE_SMOOTH"):      # the rate table takes no extra smoothing unless asked
+            lines += ["table_smooth: 1"]
+        if arm != "threshold":
+            lines += ["budget_split: volume", "borrow: across+overdraft", "borrow_periods: 2", "borrow_floor_frac: 0.1", "record_charge: common"]
     return "".join(ln + "\n" for ln in lines)
 
 
@@ -114,6 +124,8 @@ def agent_config(arm: str, frac: float, v_star: float, seed: int, port: int, sha
             sb += "  keep_parent_anchor: true\n"
         if arrival:
             sb += f"  arrival_table: {arrival}\n"
+        if os.environ.get("CHANGE_SET") == "1":   # records: the hold for the trace's kept-notice
+            sb += f"  record_hold: {os.environ.get('RECORD_HOLD', '2s')}\n"
         sb += "  sampler:\n" + block(sampler_overrides(arm), 4)
         procs += sb
         pipe.append("slobudget")
@@ -259,7 +271,7 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
   phase: 400ms
   v_star: {v_star:g}
   cap_factor: 1.25
-"""
+{'  record_cost: ' + repr(81 / 564) + chr(10) if os.environ.get('CHANGE_SET') == '1' else ''}"""
         pipe.append("capgate")
     procs += """batch:
   send_batch_size: 512

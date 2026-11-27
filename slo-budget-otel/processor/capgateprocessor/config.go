@@ -23,6 +23,9 @@ type Config struct {
 	StatsFile string `mapstructure:"stats_file"`
 	// StatsLog logs one `capgate period` line per period.
 	StatsLog bool `mapstructure:"stats_log"`
+	// RecordCost is what a record (a span with slobudget.reason ckpt_record: ids, times and the path bridge of an interior
+	// checkpoint) costs against the cap, in span units; records are counted on their own line.
+	RecordCost float64 `mapstructure:"record_cost"`
 }
 
 func (c *Config) Validate() error {
@@ -34,6 +37,9 @@ func (c *Config) Validate() error {
 	}
 	if c.VStar > 0 && c.CapFactor <= 0 {
 		return errors.New("cap_factor must be positive when v_star is set")
+	}
+	if c.RecordCost <= 0 || c.RecordCost > 1 {
+		return errors.New("record_cost must be in (0, 1]")
 	}
 	return nil
 }

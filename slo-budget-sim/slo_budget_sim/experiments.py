@@ -97,7 +97,11 @@ HASH_OPTIONAL = {"n_need_healthy": False, "plan_coin": "span", "n_need_decay": 0
                  "freeze_release": 1,       # Stage 3: rows before the field existed used the release at the first quiet period
                  # fields added later enter the hash only away from the behaviour that existed before them (2026-11-26): no
                  # smoothing (table_smooth 1), the seeded draws (coin_source rng), today's budget rule
-                 "coin_source": "rng", "table_smooth": 1, "outlier_policy": "nneed", "pool_follow_demand": False, "pool_demand_floor": 0.05}
+                 "coin_source": "rng", "table_smooth": 1, "outlier_policy": "nneed", "pool_follow_demand": False, "pool_demand_floor": 0.05,
+                 # the change set of 2026-11-27: the per-service budget, the table indexed by arrival rate, the records
+                 "budget_split": "pool", "borrow": "none", "borrow_floor": 20, "borrow_periods": 2, "borrow_floor_frac": 0.0,
+                 "table_mode": "window", "rate_alpha": 0.1, "rate_ratio": 2 ** 0.5, "records": "none", "ckpt_record_cost": 81 / 564,
+                 "lend_outliers_first": False, "overdraft_limit": "none", "lend_keep": "frac", "record_charge": "common"}
 # Stage 2d: outlier_trigger and own_margin enter the hash only for the own trigger, so that a
 # duration-trigger configuration hashes as it did before the fields existed
 TRIGGER_VARIANTS = [("duration m=0.1", {"outlier_trigger": "duration", "outlier_margin": 0.1})] + [

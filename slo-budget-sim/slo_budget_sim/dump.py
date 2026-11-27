@@ -130,8 +130,10 @@ def dump_replay(scenario: str, seed: int, volume_frac: float, out_dir: Path, arm
         add_waits(reference, 8000 + seed)
     sampler = make_arm(arm, overrides or {})
     oracle = oracle_table(reference, q=0.95, use_class=True, within=getattr(getattr(sampler, "cfg", None), "own_measure", "handler") == "within_service")
-    v_star = volume_frac * len(corpus.spans) * corpus.period / max(corpus.period, corpus.t_end - corpus.t0)
-    cap = cap_factor * v_star
+    # Python floats: sum() compensates only exact floats, and corpus.t_end is a numpy float (the export replays and the Go
+    # port both compensate the share plan's sums)
+    v_star = float(volume_frac * len(corpus.spans) * corpus.period / max(corpus.period, corpus.t_end - corpus.t0))
+    cap = float(cap_factor * v_star)
     rng_seed = 1000 + seed
     res = replay(corpus, sampler, v_star, cap, seed=rng_seed, oracle=oracle)
     out_dir.mkdir(parents=True, exist_ok=True)

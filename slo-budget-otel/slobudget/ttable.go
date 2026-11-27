@@ -310,7 +310,15 @@ type Calibrator struct {
 	PriorTable map[[2]string]float64 // (route, service) -> T before the first calibration
 	PriorB     map[[2]string]float64 // (route, service) -> own-time share of the prior split (cold_prior equal)
 	Calibrated map[[2]string]bool    // (route, service) calibrated at least once
-	PriorHits  int
+	// The rate index (table_mode rate): (route, class, service, bucket of the service's arrival rate) -> an EWMA of the
+	// window's (L, O), RateAlpha per period, not written while the service is frozen; the split reads the entry at the
+	// service's current rate, or the nearest bucket with an entry.
+	RateIndex bool
+	RateAlpha float64
+	RateRatio float64
+	rateTab   map[rateKey][2]float64
+	rates     map[string]float64
+	PriorHits int
 }
 
 // NewCalibrator mirrors Calibrator.__init__; prior is "none", "equal" or
@@ -398,6 +406,54 @@ func (c *Calibrator) DiscardPeriod() { c.cur = map[TableKey]*samples{} }
 // EndPeriod is Calibrator.end_period: close the period, purge the frozen
 // services' samples of this period, rebuild from the window.  frozen == nil
 // keeps the previous freeze set.
+type rateKey struct {
+	Route, Class, Service string
+	Bucket                int
+}
+
+// SetRates records the services' arrival rates of the period that ends (positive rates only), for the rate index.
+func (c *Calibrator) SetRates(rates map[string]float64) {
+	if c.rates == nil {
+		c.rates = map[string]float64{}
+	}
+	for svc, r := range rates {
+		if r > 0 {
+			c.rates[svc] = r
+		}
+	}
+}
+
+func (c *Calibrator) bucket(svc string) (int, bool) {
+	r, ok := c.rates[svc]
+	if !ok || r <= 0 {
+		return 0, false
+	}
+	return int(math.RoundToEven(math.Log(r) / math.Log(c.RateRatio))), true // Python's round(): half to even
+}
+
+func (c *Calibrator) rateEntry(route, cls, svc string, bk int) ([2]float64, bool) {
+	if e, ok := c.rateTab[rateKey{route, cls, svc, bk}]; ok {
+		return e, true
+	}
+	found, best, bestB := false, 0, 0
+	for k := range c.rateTab {
+		if k.Route != route || k.Class != cls || k.Service != svc {
+			continue
+		}
+		d := k.Bucket - bk
+		if d < 0 {
+			d = -d
+		}
+		if !found || d < best || (d == best && k.Bucket < bestB) {
+			found, best, bestB = true, d, k.Bucket
+		}
+	}
+	if !found {
+		return [2]float64{}, false
+	}
+	return c.rateTab[rateKey{route, cls, svc, bestB}], true
+}
+
 func (c *Calibrator) EndPeriod(frozen map[string]bool) {
 	if frozen != nil {
 		c.Freeze = map[string]bool{}
@@ -517,6 +573,27 @@ func (c *Calibrator) rebuild(merged map[TableKey]*samples) {
 			if len(s.d) >= MinSamples {
 				L.set(svc, WeightedQuantile(s.d, s.w, c.Q))
 				O.set(svc, WeightedQuantile(s.o, s.w, c.Q))
+			}
+			if c.RateIndex {
+				if bk, ok := c.bucket(svc); ok {
+					if l, has := L.get(svc); has { // this period's estimate into the entry at the service's rate
+						o, _ := O.get(svc)
+						if c.rateTab == nil {
+							c.rateTab = map[rateKey][2]float64{}
+						}
+						key := rateKey{route, cls, svc, bk}
+						if old, ok := c.rateTab[key]; ok {
+							a := c.RateAlpha
+							c.rateTab[key] = [2]float64{(1-a)*old[0] + a*l, (1-a)*old[1] + a*o}
+						} else {
+							c.rateTab[key] = [2]float64{l, o}
+						}
+					}
+					if e, ok := c.rateEntry(route, cls, svc, bk); ok { // the split reads the entry at the current rate
+						L.set(svc, e[0])
+						O.set(svc, e[1])
+					}
+				}
 			}
 		}
 		Oused := O

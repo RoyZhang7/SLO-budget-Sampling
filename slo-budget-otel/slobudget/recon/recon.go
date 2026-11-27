@@ -14,6 +14,7 @@ package recon
 
 import (
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
@@ -48,7 +49,10 @@ type Span struct {
 	Kind       string // KindServer or KindClient
 	Start, End uint64 // ns
 	BR, D      []byte // the Path Bridge fields, nil when absent
-	Synthetic  bool   // an earlier reconstruction's placeholder: ignored as a source
+	// Ancestry: the exact and priority kinds' path (DecodeAncestry): the ids from the last checkpoint down to the parent, the
+	// parent last; nil when absent
+	Ancestry  []SpanID
+	Synthetic bool // an earlier reconstruction's placeholder: ignored as a source
 }
 
 // Placeholder is a reconstructed ancestor.
@@ -197,6 +201,37 @@ type keptSpan struct {
 	Span
 	depth  int
 	anchor SpanID
+	chain  []SpanID // Ancestry, when it ends at the span's own parent
+}
+
+// DecodeAncestry reads the exact and priority bridge kinds' ancestry path: span ids as 16 hex digits separated by commas, root
+// side first, ending with the span itself (eb writes a leading comma when the chain starts at the root; priority's bloom mode
+// writes a few base64 characters, which is not a path).  It returns the ancestors, the parent last, without the span itself;
+// nil when the payload is not a path of 16-digit ids or does not end with self.
+func DecodeAncestry(s string, self SpanID) []SpanID {
+	if s == "" {
+		return nil
+	}
+	var ids []SpanID
+	for _, tok := range strings.Split(s, ",") {
+		if tok == "" {
+			continue
+		}
+		if len(tok) != 16 {
+			return nil
+		}
+		raw, err := hex.DecodeString(tok)
+		if err != nil {
+			return nil
+		}
+		var id SpanID
+		copy(id[:], raw)
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 || ids[len(ids)-1] != self {
+		return nil
+	}
+	return ids[:len(ids)-1]
 }
 
 // slot identifies an ancestor position in the trace: two kept spans whose chains pass
@@ -224,6 +259,9 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 		}
 		ks := &keptSpan{Span: s}
 		ks.depth, ks.anchor = DecodeBridge(s.BR, s.D)
+		if n := len(s.Ancestry); n > 0 && s.Ancestry[n-1] == s.Parent {
+			ks.chain = s.Ancestry
+		}
 		if s.Parent.IsZero() {
 			ks.depth = 0
 		}
@@ -258,6 +296,9 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 		}
 	}
 	for _, ks := range order {
+		for _, id := range ks.chain { // every id of an ancestry path is real
+			known[id] = true
+		}
 		if ks.depth < 1 || ks.Parent.IsZero() {
 			continue
 		}
@@ -291,6 +332,7 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 		orphans = append(orphans, classify(ks, kept))
 		curID, curParent, curDepth, curSvc, curKind, curName := ks.ID, ks.Parent, ks.depth, ks.Service, ks.Kind, ks.Operation
 		curAnchor := ks.anchor
+		curChain := ks.chain // the path above curID: its last id is curParent
 		curStart, curEnd := ks.Start, ks.End
 		for !curParent.IsZero() {
 			if _, ok := kept[curParent]; ok {
@@ -343,6 +385,8 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 			}
 			var next SpanID
 			switch {
+			case len(curChain) >= 2: // the path names the parent of this placeholder
+				next = curChain[len(curChain)-2]
 			case p.Depth == 0:
 			case curKind == KindServer && !curAnchor.IsZero() && curDepth >= 2:
 				next = curAnchor // the checkpoint two levels up names the grandparent
@@ -363,7 +407,12 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 			attach(curParent, curID)
 			curID, curParent, curDepth, curSvc, curKind, curName = p.ID, p.Parent, p.Depth, p.Service, p.Kind, p.Operation
 			curAnchor = SpanID{}
-			if curDepth < 0 {
+			if len(curChain) >= 2 {
+				curChain = curChain[:len(curChain)-1]
+			} else {
+				curChain = nil
+			}
+			if curDepth < 0 && len(curChain) == 0 {
 				break
 			}
 		}
@@ -416,6 +465,16 @@ func Reconstruct(tid TraceID, route string, spans []Span, g *CallGraph, opt Opti
 // `_br` anchor two levels up.
 func classify(ks *keptSpan, kept map[SpanID]*keptSpan) Placement {
 	pl := Placement{Span: ks.ID, Kind: ks.Kind, Depth: ks.depth, Class: "open", Hole: 1}
+	if n := len(ks.chain); n > 0 { // an ancestry path: the nearest kept id on it, else open with every link known
+		for i := n - 2; i >= 0; i-- {
+			if _, ok := kept[ks.chain[i]]; ok {
+				pl.Class, pl.Hole = "kept", n-1-i
+				return pl
+			}
+		}
+		pl.Hole = n
+		return pl
+	}
 	switch {
 	case ks.depth == 1:
 		pl.Class, pl.Hole = "root", 1

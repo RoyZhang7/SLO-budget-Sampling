@@ -43,8 +43,8 @@ type report struct {
 	HoleOne                 int            `json:"placed_with_hole_1"`
 	HoleOneFracOfOrphans    float64        `json:"hole_1_frac_of_orphans"`
 	HoleOneFracOfPlaceable  float64        `json:"hole_1_frac_of_placeable"`
-	HoleHistKnownIDs        map[string]int `json:"hole_hist_known_ids"`        // class:hole -> count
-	HoleHistFull            map[string]int `json:"hole_hist_full"`             // placeholders between the orphan and its nearest real ancestor / root
+	HoleHistKnownIDs        map[string]int `json:"hole_hist_known_ids"` // class:hole -> count
+	HoleHistFull            map[string]int `json:"hole_hist_full"`      // placeholders between the orphan and its nearest real ancestor / root
 	OrphansByKind           map[string]int `json:"orphans_by_kind"`
 	PlaceableByKind         map[string]int `json:"placeable_by_kind"`
 	Placeholders            int            `json:"placeholders"`
@@ -80,21 +80,23 @@ type reasonCoverage struct {
 
 // bridgeStats describes what `_br` / `_d` carry in the export.
 type bridgeStats struct {
-	ByKind                 map[string]map[string]int `json:"by_kind"` // kind -> {br, d, neither, both}
-	BRLengths              map[string]int            `json:"br_byte_lengths"`
-	DLengths               map[string]int            `json:"d_byte_lengths"`
-	DepthByKind            map[string]map[string]int `json:"depth_by_kind"`
-	BRDepthParity          map[string]int            `json:"br_depth_parity"` // even / odd depths among _br carriers
-	AnchorChecks           map[string]int            `json:"anchor_checks"`   // grandparent kept: anchor == grandparent / mismatch; anchor == parent
-	RootBRZero             int                       `json:"root_br_all_zero"`
+	ByKind          map[string]map[string]int `json:"by_kind"` // kind -> {br, d, neither, both}
+	BRLengths       map[string]int            `json:"br_byte_lengths"`
+	DLengths        map[string]int            `json:"d_byte_lengths"`
+	DepthByKind     map[string]map[string]int `json:"depth_by_kind"`
+	BRDepthParity   map[string]int            `json:"br_depth_parity"` // even / odd depths among _br carriers
+	AnchorChecks    map[string]int            `json:"anchor_checks"`   // grandparent kept: anchor == grandparent / mismatch; anchor == parent
+	RootBRZero      int                       `json:"root_br_all_zero"`
+	AncestryByKind  map[string]int            `json:"ancestry_by_kind"` // spans with a decodable ancestry path (eb, priority)
+	AncestryLengths map[string]int            `json:"ancestry_lengths"` // ancestors on the path
 }
 
 type traceAcc struct {
-	spans    []recon.Span
-	route    string
-	kept     map[recon.SpanID]recon.Span
-	reason   map[recon.SpanID]string // slobudget.reason
-	synthIn  int
+	spans   []recon.Span
+	route   string
+	kept    map[recon.SpanID]recon.Span
+	reason  map[recon.SpanID]string // slobudget.reason
+	synthIn int
 }
 
 func main() {
@@ -152,7 +154,7 @@ func run(inPath, outPath string, g *recon.CallGraph, opt options) (*report, erro
 		}
 	}
 	rep := &report{HoleHistKnownIDs: map[string]int{}, HoleHistFull: map[string]int{}, OrphansByKind: map[string]int{}, PlaceableByKind: map[string]int{},
-		Bridge: bridgeStats{ByKind: map[string]map[string]int{}, BRLengths: map[string]int{}, DLengths: map[string]int{}, DepthByKind: map[string]map[string]int{},
+		Bridge: bridgeStats{ByKind: map[string]map[string]int{}, BRLengths: map[string]int{}, DLengths: map[string]int{}, DepthByKind: map[string]map[string]int{}, AncestryByKind: map[string]int{}, AncestryLengths: map[string]int{},
 			BRDepthParity: map[string]int{}, AnchorChecks: map[string]int{}}, SynthesizedIDsInOutput: opt.synthesize, ByReason: map[string]*reasonCoverage{}}
 	resNames := map[string]string{} // short -> resource service.name seen anywhere
 	for _, tr := range traces {
@@ -384,6 +386,7 @@ func parseTrace(tr map[string]any, defaultRoute string, rep *report) traceAcc {
 			s.Service = slobudget.NormalizeService(asString(p["serviceName"]))
 		}
 		r := raw{}
+		var ancestry, bagHA string
 		for _, t := range asList(sm["tags"]) {
 			tm := asMap(t)
 			switch asString(tm["key"]) {
@@ -407,7 +410,14 @@ func parseTrace(tr map[string]any, defaultRoute string, rep *report) traceAcc {
 				}
 			case "slobudget.reason":
 				acc.reason[s.ID] = asString(tm["value"])
+			case "ancestry":
+				ancestry = asString(tm["value"])
+			case "__bag.ha":
+				bagHA = asString(tm["value"])
 			}
+		}
+		if s.Ancestry = recon.DecodeAncestry(ancestry, s.ID); s.Ancestry == nil {
+			s.Ancestry = recon.DecodeAncestry(bagHA, s.ID) // the priority kind's own path, on every span
 		}
 		if s.Synthetic {
 			acc.synthIn++
@@ -454,6 +464,10 @@ func parseTrace(tr map[string]any, defaultRoute string, rep *report) traceAcc {
 		}
 		if r.hasD {
 			rep.Bridge.DLengths[fmt.Sprint(len(s.D))]++
+		}
+		if len(s.Ancestry) > 0 {
+			rep.Bridge.AncestryByKind[s.Kind]++
+			rep.Bridge.AncestryLengths[fmt.Sprint(len(s.Ancestry))]++
 		}
 		dk := rep.Bridge.DepthByKind[s.Kind]
 		if dk == nil {
@@ -534,7 +548,9 @@ func appendPlaceholders(tr map[string]any, tid recon.TraceID, ph []recon.Placeho
 	tr["spans"] = spans
 }
 
-func tag(k, typ string, v any) map[string]any { return map[string]any{"key": k, "type": typ, "value": v} }
+func tag(k, typ string, v any) map[string]any {
+	return map[string]any{"key": k, "type": typ, "value": v}
+}
 
 func binaryTag(tm map[string]any) []byte {
 	v := asString(tm["value"])
@@ -585,7 +601,7 @@ func parseSpanID(s string) (recon.SpanID, error) {
 }
 
 func asMap(v any) map[string]any { m, _ := v.(map[string]any); return m }
-func asList(v any) []any        { l, _ := v.([]any); return l }
+func asList(v any) []any         { l, _ := v.([]any); return l }
 func asString(v any) string      { s, _ := v.(string); return s }
 func asInt(v any) int64 {
 	switch x := v.(type) {

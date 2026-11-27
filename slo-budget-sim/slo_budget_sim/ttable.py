@@ -173,13 +173,18 @@ class Calibrator:
 
     def __init__(self, graph: CallGraph, routes_slo: dict[str, float], q: float = 0.95,
                  min_class_samples: int = 20, window: int = 2, use_class: bool = True, prior: str = "none", within: bool = False,
-                 smooth: int = 1):
+                 smooth: int = 1, rate_index: bool = False, rate_alpha: float = 0.1, rate_ratio: float = 2 ** 0.5):
         self.graph = graph
         self.routes_slo = routes_slo
         self.q = q
         # smooth K: the published b of a key is the mean of its last K calibrations' raw values (1: today's, the latest alone);
         # a frozen service's raw value is its held b, so the freeze is kept
         self.smooth = max(1, int(smooth))
+        # the rate-indexed table (table_mode rate): (route, class, service, bucket) -> EWMA of (L, O); the services' arrival rates
+        self.rate_index, self.rate_alpha, self.rate_ratio = bool(rate_index), float(rate_alpha), float(rate_ratio)
+        self.rate_tab: dict[tuple[str, str, str, int], tuple[float, float]] = {}
+        self.rates: dict[str, float] = {}
+        self.rate_bucket_used: dict[str, int] = {}          # the bucket each service's entry came from at the last rebuild
         self._braw: list[dict[tuple[str, str, str], float]] = []
         self.min_class_samples = min_class_samples
         self.use_class = use_class
@@ -223,12 +228,30 @@ class Calibrator:
         as long as it runs: it never closes a period of its own."""
         self._cur = {}
 
-    def end_period(self, frozen: set[str] | None = None) -> None:
+    def _bucket(self, svc: str) -> int | None:
+        r = self.rates.get(svc)
+        if r is None or r <= 0:
+            return None
+        return int(round(math.log(r) / math.log(self.rate_ratio)))
+
+    def _rate_entry(self, route: str, cls: str, svc: str, bk: int):
+        e = self.rate_tab.get((route, cls, svc, bk))
+        if e is not None:
+            return e, bk
+        near = [(abs(k[3] - bk), k[3]) for k in self.rate_tab if k[:3] == (route, cls, svc)]
+        if not near:
+            return None, None
+        _, nb = min(near)
+        return self.rate_tab[(route, cls, svc, nb)], nb
+
+    def end_period(self, frozen: set[str] | None = None, rates: dict[str, float] | None = None) -> None:
         """Close the period.  Samples of `frozen` services from this period are
         purged before they enter the window, so that when the service unfreezes
         the window holds no samples from its frozen periods."""
         if frozen is not None:
             self.freeze = set(frozen)
+        if rates:
+            self.rates.update({s: r for s, r in rates.items() if r > 0})
         if self.freeze:
             self._cur = {k: v for k, v in self._cur.items() if k[2] not in self.freeze}
         self._buf.append(self._cur)
@@ -288,6 +311,18 @@ class Calibrator:
                 if len(d) >= MIN_SAMPLES:
                     L[svc] = weighted_quantile(d, w, self.q)
                     O[svc] = weighted_quantile(o, w, self.q)
+                if self.rate_index:
+                    bk = self._bucket(svc)
+                    if bk is not None:
+                        if svc in L:                     # write this period's estimate into the entry at the service's rate
+                            old = self.rate_tab.get((route, cls, svc, bk))
+                            a = self.rate_alpha
+                            self.rate_tab[(route, cls, svc, bk)] = ((L[svc], O[svc]) if old is None else
+                                                                    ((1 - a) * old[0] + a * L[svc], (1 - a) * old[1] + a * O[svc]))
+                        e, used = self._rate_entry(route, cls, svc, bk)
+                        if e is not None:                # the split reads the entry at the current rate
+                            L[svc], O[svc] = e
+                            self.rate_bucket_used[svc] = used
             Tsplit, bsplit = split_budgets(self.routes_slo[route], L, self.graph, route, O, held_T, held_b)
             for svc, Tv in Tsplit.items():
                 table[(route, cls, svc)] = Tv

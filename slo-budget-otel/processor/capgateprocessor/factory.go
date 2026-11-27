@@ -29,10 +29,11 @@ func NewFactory() processor.Factory {
 
 func createDefaultConfig() component.Config {
 	return &Config{
-		Period:    5 * time.Second,
-		Grace:     400 * time.Millisecond,
-		CapFactor: 1.25,
-		StatsLog:  true,
+		Period:     5 * time.Second,
+		Grace:      400 * time.Millisecond,
+		CapFactor:  1.25,
+		RecordCost: 81.0 / 564.0,
+		StatsLog:   true,
 	}
 }
 

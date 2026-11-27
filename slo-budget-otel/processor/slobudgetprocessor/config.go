@@ -76,6 +76,12 @@ type Config struct {
 	// sampler.own_measure within_service.  Empty: off (also when the stamp in the tee has attached
 	// it already, slobudgetarrivalprocessor).
 	ArrivalTable string `mapstructure:"arrival_table"`
+	// RecordHold (sampler.records interior_kept): a dropped interior server span (a path-bridge checkpoint with client
+	// children) is kept aside this long for a kept-notice of its trace (type 3, broadcast once per trace by any agent that
+	// keeps a span of it; it pins no root).  When one arrives, or one was there already, the span leaves as a record: its ids,
+	// times and path bridge only, charged ckpt_record_cost span units to its service.  0: a record only when the trace is
+	// already known kept when the span is decided.
+	RecordHold time.Duration `mapstructure:"record_hold"`
 }
 
 func (c *Config) Validate() error {
@@ -92,6 +98,9 @@ func (c *Config) Validate() error {
 	if c.RootHold < 0 {
 		return errors.New("root_hold must be >= 0")
 	}
+	if c.RecordHold < 0 {
+		return errors.New("record_hold must be >= 0")
+	}
 	switch c.ClientSpans {
 	case "plan", "drop", "decide":
 	default:
@@ -104,6 +113,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Central == "" && c.StandaloneVStar <= 0 {
 		return errors.New("either central or standalone_v_star is required")
+	}
+	if c.Central == "" && c.Sampler.BudgetSplit != "pool" {
+		return errors.New("the per-service budget (budget_split volume | equal) needs a central: the allowances come from its share plan")
 	}
 	if c.Sampler.ColdPrior == "file" && c.TTableFile == "" {
 		return errors.New("cold_prior file needs ttable_file")

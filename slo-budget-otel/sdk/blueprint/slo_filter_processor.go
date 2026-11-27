@@ -111,7 +111,7 @@ func sloFilterUpdate(st sloAgentState, now time.Time) {
 	if sloFilter == nil || st.BTable == nil {
 		return
 	}
-	sloFilter.st.Update(slofilter.Poll{Version: st.Version, Period: st.Period, PeriodS: st.PeriodS, BTable: st.BTable, PlanP: st.PlanP}, now)
+	sloFilter.st.Update(slofilter.Poll{Version: st.Version, Period: st.Period, PeriodS: st.PeriodS, BTable: st.BTable, PlanP: st.PlanP, PlanCoin: st.PlanCoin}, now)
 }
 
 // periodCheck sends the period-end count record when a period ended with dropped spans still uncounted: a span of this
@@ -125,6 +125,15 @@ func (f *sloFilterState) periodCheck(now time.Time) {
 		trace.WithAttributes(attribute.Bool(slofilter.AttrCountRecord, true), attribute.Int64(slofilter.AttrCountPeriod, rec.Period),
 			attribute.Int(slofilter.AttrDropped, rec.Dropped)))
 	sp.End()
+}
+
+// sloTraceID is the low 8 bytes of the trace id, the agent's and the simulator's trace coin input (traceIDToU64).
+func sloTraceID(id trace.TraceID) uint64 {
+	var v uint64
+	for _, b := range id[8:] {
+		v = v<<8 | uint64(b)
+	}
+	return v
 }
 
 func sloSpanID(id trace.SpanID) uint64 {
@@ -157,7 +166,7 @@ func sloFilterOnEnd(s sdktrace.ReadOnlySpan) ([]attribute.KeyValue, bool) {
 	start, end := s.StartTime().UnixNano(), s.EndTime().UnixNano()
 	switch s.SpanKind() {
 	case trace.SpanKindClient:
-		d := f.st.ClientEnded(sloSpanID(s.SpanContext().SpanID()), parent, start, end)
+		d := f.st.ClientEnded(sloSpanID(s.SpanContext().SpanID()), parent, sloTraceID(s.SpanContext().TraceID()), start, end)
 		f.metrics(now)
 		f.periodCheck(now)
 		return nil, d.Export
@@ -180,7 +189,7 @@ func sloFilterOnEnd(s sdktrace.ReadOnlySpan) ([]attribute.KeyValue, bool) {
 				arrival = at
 			}
 		}
-		d := f.st.ServerEnded(sloSpanID(s.SpanContext().SpanID()), parent == 0, route, class, start, end, arrival, s.Status().Code == codes.Error, now)
+		d := f.st.ServerEnded(sloSpanID(s.SpanContext().SpanID()), sloTraceID(s.SpanContext().TraceID()), parent == 0, route, class, start, end, arrival, s.Status().Code == codes.Error, now)
 		f.metrics(now)
 		f.periodCheck(now)
 		if !d.Export {
@@ -205,5 +214,5 @@ func (f *sloFilterState) metrics(now time.Time) {
 	st := f.st.Stats()
 	slog.Info("slobudget_filter_metrics", "service", f.st.Service, "roots", st.Roots, "servers", st.Servers, "clients", st.Clients, "exported", st.Exported,
 		"dropped", st.Dropped+st.ClientsDropped, "outliers", st.Outliers, "errors", st.Errors, "plan", st.Plan, "no_arrival", st.NoArrival,
-		"no_threshold", st.NoThreshold, "count_records", st.CountRecords, "staleness_ms", st.Staleness.Milliseconds(), "table_open", f.opened.Load(), "pending", f.st.Pending())
+		"no_threshold", st.NoThreshold, "interior", st.Interior, "count_records", st.CountRecords, "staleness_ms", st.Staleness.Milliseconds(), "table_open", f.opened.Load(), "pending", f.st.Pending())
 }

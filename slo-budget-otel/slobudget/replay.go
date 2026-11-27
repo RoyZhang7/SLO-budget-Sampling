@@ -43,6 +43,13 @@ func Replay(c *Corpus, cfg Config, vStar, cap float64, seed uint64, oracle *Cali
 	if err != nil {
 		return nil, nil, err
 	}
+	s.PeriodLen, s.CapUnits = c.Period, cap
+	s.InitShares(c.Services)
+	for i := range c.Spans { // records: a span with children is interior
+		if p := c.Spans[i].ParentIdx; p >= 0 {
+			c.Spans[p].Interior = true
+		}
+	}
 	n := len(c.Spans)
 	events := make([]event, 0, 2*n)
 	for i := range c.Spans {
@@ -80,6 +87,8 @@ func Replay(c *Corpus, cfg Config, vStar, cap float64, seed uint64, oracle *Cali
 		cost := 1.0
 		if reason == "root_record" {
 			cost = cfg.RecordCost
+		} else if reason == "ckpt_record" {
+			cost = cfg.CkptRecordCost
 		}
 		st.KeptPre++
 		st.CostPre += cost
@@ -136,6 +145,14 @@ func Replay(c *Corpus, cfg Config, vStar, cap float64, seed uint64, oracle *Cali
 		} else {
 			st.Dropped[d.Reason]++
 			res.Decisions[ev.idx] = d
+		}
+		for _, r := range s.TakeReleases() { // records released at the request's end
+			if r.Keep {
+				admit(r.Idx, r.P, r.Reason)
+			} else {
+				st.Dropped[r.Reason]++
+				res.Decisions[r.Idx] = Decision{false, r.P, r.Reason}
+			}
 		}
 		if left[sp.TraceID]--; left[sp.TraceID] == 0 {
 			delete(reqs, sp.TraceID)

@@ -45,9 +45,9 @@ source "$MOD/tools/campaign/faults.env"
 [ -n "${LATE_MODE:-}" ] && LATE_EVERYWHERE_MODE=$LATE_MODE
 [ -n "${LATE_LEVEL:-}" ] && { FAULT_LEVEL_ALL=$LATE_LEVEL; BURN_THREADS_ALL=$LATE_LEVEL; }
 [ -n "${LATE_LIMIT:-}" ] && BURN_LIMIT_ALL=$LATE_LIMIT
-if [ "$ARRIVAL" = 1 ] || [ -n "$VARIANT${OWN_MEASURE:-}${LATE_MODE:-}${LATE_LEVEL:-}${LATE_LIMIT:-}${EXPECT_BRIDGE_KIND:-}${PERIOD_DETAIL_LOG:-}${TABLE_SMOOTH:-}" ] \
+if [ "$ARRIVAL" = 1 ] || [ -n "$VARIANT${OWN_MEASURE:-}${LATE_MODE:-}${LATE_LEVEL:-}${LATE_LIMIT:-}${EXPECT_BRIDGE_KIND:-}${PERIOD_DETAIL_LOG:-}${TABLE_SMOOTH:-}${CHANGE_SET:-}" ] \
         || [ "$(basename "$CALLGRAPH")" != callgraph.json ]; then   # not a plain arm: a label and a directory of its own
-    { [ -n "$VARIANT" ] && [ -n "${RUN_ID:-}" ]; } || { echo "ARRIVAL, OWN_MEASURE, CALLGRAPH, LATE_*, EXPECT_BRIDGE_KIND, PERIOD_DETAIL_LOG, TABLE_SMOOTH and VARIANT need a VARIANT and a RUN_ID of their own"; exit 2; }
+    { [ -n "$VARIANT" ] && [ -n "${RUN_ID:-}" ]; } || { echo "ARRIVAL, OWN_MEASURE, CALLGRAPH, LATE_*, EXPECT_BRIDGE_KIND, PERIOD_DETAIL_LOG, TABLE_SMOOTH, CHANGE_SET and VARIANT need a VARIANT and a RUN_ID of their own"; exit 2; }
 fi
 # the overhead experiment has the cluster (a job can be appended while its runs are on): wait
 while pgrep -f '^([^ ]*/)?bash [^ ]*tools/overhead/(run_overhead|overhead_queue|knee|live_check)\.sh' > /dev/null; do sleep 30; done
@@ -187,6 +187,7 @@ case "$SCENARIO" in
     noisy_neighbour) FAULT_TARGET=socialgraph; FAULT_AT=240; CULPRIT='"socialgraph"'; FAULT_MODE=spin ;;
     late_everywhere) FAULT_TARGET=all; FAULT_AT=240; FAULT_MODE=${LATE_EVERYWHERE_MODE:-spin} ;;
     bursty) BURST_AT=360 ;;
+    bursty3) BURST_AT="120 300 480" ;;   # three identical bursts: the same load level recurs (the table indexed by arrival rate)
     *) fail "unknown scenario $SCENARIO" ;;
 esac
 LEVEL=""; FEXTRA=""; FAULT_LIMIT=""; DUTY=""
@@ -221,11 +222,18 @@ if [ -n "$FAULT_TARGET" ]; then
     ) &
     FPID=$!
 fi
-if [ "$BURST_AT" -gt 0 ]; then
-    ( python3 -c "import time; time.sleep(max(0, $T0 + $BURST_AT + $DELTA - time.time()))"
-      BS=$(python3 -c "import time; print(round(time.time(), 3))")
-      RANDOM_SEED=$((SEED + 100)) wrk -t2 -c20 -d"${BURST_FOR}"s -L -s "$LUA" "$URL" -R"$BURST_RPS" > "$RD/wrk-burst.log" 2>&1
-      echo "{\"start\": $BS, \"end\": $(python3 -c "import time; print(round(time.time(), 3))"), \"extra_rps\": $BURST_RPS}" > "$RD/burst.json"
+if [ "$BURST_AT" != 0 ]; then
+    ( i=0
+      for at in $BURST_AT; do       # bursty: one burst (as before); bursty3: three, each recorded in bursts.jsonl
+          python3 -c "import time; time.sleep(max(0, $T0 + $at + $DELTA - time.time()))"
+          BS=$(python3 -c "import time; print(round(time.time(), 3))")
+          sfx=""; [ $i -gt 0 ] && sfx="-$i"
+          RANDOM_SEED=$((SEED + 100 + i)) wrk -t2 -c20 -d"${BURST_FOR}"s -L -s "$LUA" "$URL" -R"$BURST_RPS" > "$RD/wrk-burst$sfx.log" 2>&1
+          rec="{\"start\": $BS, \"end\": $(python3 -c "import time; print(round(time.time(), 3))"), \"extra_rps\": $BURST_RPS}"
+          [ $i -eq 0 ] && echo "$rec" > "$RD/burst.json"
+          echo "$rec" >> "$RD/bursts.jsonl"
+          i=$((i + 1))
+      done
     ) &
     BPID=$!
 fi
@@ -267,6 +275,8 @@ if fault:
     fault.update({"kind": "cpu-$FAULT_MODE", "culprit": $CULPRIT, "targets": ["$FAULT_TARGET".replace("post-storage", "poststorage")],
                   "limit": "${FAULT_LIMIT:-}" or None, "extra_duty": "${FEXTRA:-}" if "$FAULT_MODE" == "spinf" else None})
 burst = load("burst.json")
+bp = os.path.join(rd, "bursts.jsonl")
+bursts = [json.loads(x) for x in open(bp) if x.strip()] if os.path.exists(bp) else None
 def digests(text):   # "container=docker-pullable://repo@sha256:... ..." -> {container: [digests]}
     out = {}
     for item in text.split():
@@ -298,7 +308,7 @@ for item in "$PLACEMENT".split():
         placement_nodes.setdefault(svc, set()).add(node)
 meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scenario": "$SCENARIO", "volume_frac": $VOL, "v_star": round($VOL * 11500),
         "cap": 1.25 * round($VOL * 11500), "seed": $SEED, "slo_ms": {"compose_post": 23.4}, "period_s": 5, "margin": 0.1,
-        "t0": $T0, "t1": $T1, "delta_s": $DELTA, "fault": fault, "burst": burst, "placement": placement,
+        "t0": $T0, "t1": $T1, "delta_s": $DELTA, "fault": fault, "burst": burst, "bursts": bursts, "placement": placement,
         "placement_nodes": {k: sorted(v) for k, v in placement_nodes.items()},
         "arm_params": {"head_r": $VOL, "tail_p": $VOL, "tail_decision_wait_s": float("$TAIL_WAIT".rstrip("s")),
                        "reservoir_shares": json.loads('$RESERVOIR_SHARES')},
@@ -306,7 +316,8 @@ meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scen
         "rps": $RPS, "dur_s": $DUR,
         "callgraph": os.path.basename("$CALLGRAPH"), "arrival_pin": "$ARRIVAL_PIN" if "$ARRIVAL" == "1" else None,
         "sampler_env": {"outlier_trigger": "${OUTLIER_TRIGGER:-}" or None, "own_margin": "${OWN_MARGIN:-}" or None,
-                        "own_measure": "${OWN_MEASURE:-}" or None, "server_hold": "${SERVER_HOLD:-}" or None}}
+                        "own_measure": "${OWN_MEASURE:-}" or None, "server_hold": "${SERVER_HOLD:-}" or None,
+                        "change_set": "${CHANGE_SET:-}" or None, "record_hold": "${RECORD_HOLD:-}" or None}}
 json.dump(meta, open(os.path.join(rd, "meta.json"), "w"), indent=1)
 PY
 touch "$RD/collected"

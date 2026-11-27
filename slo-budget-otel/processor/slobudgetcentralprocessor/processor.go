@@ -29,6 +29,7 @@ const (
 	attrOwnUS     = "slobudget.own_us"
 	attrArrival   = arrivalstamp.Attr
 	attrRoot      = "slo.r"
+	attrReason    = "slobudget.reason"
 	attrClass     = "slo.c"
 )
 
@@ -45,6 +46,9 @@ type central struct {
 	version   int
 	period    int64
 	admitted  float64 // span units admitted this period (after the cap)
+	records   int     // records admitted this period (ckpt_record spans, at ckpt_record_cost units each)
+	recUnits  float64
+	recDrops  int
 	received  int     // spans received this period
 	capDrops  int
 	spansEwma float64 // spans per period, smoothed (for V* = frac x spans), over full periods only
@@ -78,6 +82,10 @@ type periodSummary struct {
 	Table       map[string]float64 `json:"table_ms"` // route-level T per service in ms
 	Demand      float64            `json:"demand"`   // admitted + pool refusals + cap drops (the refill's input when refill_input is demand)
 	RequestsSeen     int           `json:"requests_seen"`     // requests first seen by the agents
+	Records          int           `json:"records"`           // records admitted (their own line: not kept spans)
+	RecordUnits      float64       `json:"record_units"`      // ... and their cost in span units
+	RecordsDropped   int           `json:"records_cap_dropped"`
+	AgentRecords     int           `json:"agent_records"`     // records the agents exported, from their reports
 	BudgetPropagated int           `json:"budget_propagated"` // of those, with the SDK-issued budget
 }
 
@@ -108,6 +116,8 @@ func newCentral(set processor.Settings, cfg *Config, next consumer.Traces) (*cen
 	s.Cal.UseOwn = cfg.OwnTime == "stamped"
 	c.vStar = vStar
 	c.cap = cfg.CapFactor * vStar
+	s.PeriodLen, s.CapUnits = cfg.Period.Seconds(), c.cap
+	s.InitShares(nil) // budget_split volume | equal: the first period end gives every reported service its share
 	return c, nil
 }
 
@@ -193,6 +203,22 @@ func (c *central) admit(span ptrace.Span, svc string) bool {
 	if dur < 0 {
 		dur = 0
 	}
+	if v, ok := attrs.Get(attrReason); ok && v.AsString() == "ckpt_record" {
+		// a record (ids, times, the path bridge): not a kept span, not a calibration sample; its cost against the cap
+		cost := c.cfg.Sampler.CkptRecordCost
+		if !counts {
+			return true
+		}
+		if c.admitted+cost > c.cap+1e-9 {
+			c.capDrops++
+			c.recDrops++
+			return false
+		}
+		c.admitted += cost
+		c.records++
+		c.recUnits += cost
+		return true
+	}
 	p := 1.0
 	if v, ok := attrs.Get(attrSamplingP); ok {
 		p = v.Double()
@@ -268,7 +294,7 @@ func (c *central) closePeriod() {
 			c.cap = math.Inf(1)
 		}
 	}
-	demand := c.admitted + float64(c.capDrops)
+	demand := c.admitted + float64(c.capDrops-c.recDrops) + float64(c.recDrops)*c.cfg.Sampler.CkptRecordCost // cap drops at their cost
 	for _, r := range reports {
 		demand += float64(r.RefusedPool)
 	}
@@ -296,6 +322,7 @@ func (c *central) closePeriod() {
 		nSvc = 12
 	}
 	c.s.SetVolumeTarget(c.vStar, nSvc)
+	c.s.CapUnits = c.cap
 	c.graph.rebuild() // the learned structure the calibrator splits over
 	c.s.LoadCounters(reports)
 	c.s.OnPeriodEnd(int(per), refillInput)
@@ -304,13 +331,14 @@ func (c *central) closePeriod() {
 	c.update.Peers = maps.Clone(c.peers)
 	sum := periodSummary{Period: per, Received: c.received, Admitted: c.admitted, CapDropped: c.capDrops, Spans: totalSpans,
 		B: c.s.B, NNeed: slobudget.WireFloat(c.s.NNeed), VStar: c.vStar, Frozen: c.update.Frozen, Reports: len(reports), Table: map[string]float64{},
-		Demand: demand}
+		Demand: demand, Records: c.records, RecordUnits: c.recUnits, RecordsDropped: c.recDrops}
 	for _, r := range reports {
 		sum.Requests += r.Requests
 		sum.KeptTotal += r.KeptTotal
 		sum.KeptOutlier += r.KeptOutlier
 		sum.RequestsSeen += r.RequestsSeen
 		sum.BudgetPropagated += r.BudgetPropagated
+		sum.AgentRecords += r.Records
 	}
 	for k, T := range c.s.Cal.Table {
 		if k.Class == "*" {
@@ -326,8 +354,13 @@ func (c *central) closePeriod() {
 			zap.Int("spans", totalSpans), zap.Int("received", c.received), zap.Float64("admitted", c.admitted), zap.Int("cap_dropped", c.capDrops), zap.Float64("demand", demand),
 			zap.Float64("v_star", c.vStar), zap.Float64("B", c.s.B), zap.Float64("n_need", c.s.NNeed), zap.Strings("frozen", c.update.Frozen),
 			zap.Int("table", len(c.s.Cal.Table)))
+		if c.cfg.Sampler.Records != "none" { // the records' own line
+			c.log.Info("slobudget central records", zap.Int64("period", per), zap.Int("records", c.records), zap.Float64("record_units", c.recUnits),
+				zap.Int("records_cap_dropped", c.recDrops), zap.Int("agent_records", sum.AgentRecords), zap.Float64("records_off_v_star", c.s.RecExp()))
+		}
 	}
 	c.received, c.admitted, c.capDrops = 0, 0, 0
+	c.records, c.recUnits, c.recDrops = 0, 0, 0
 	c.period++
 }
 

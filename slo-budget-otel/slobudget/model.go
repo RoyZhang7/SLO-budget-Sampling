@@ -33,6 +33,9 @@ type Span struct {
 	ParentSpanID uint64 // the parent's span id (0 for a root): keep_parent forces it
 	// DroppedBefore: ordinary spans of the service an in-service filter dropped before this one; they count as seen.
 	DroppedBefore int
+	// Interior: the span has children (records interior_kept: a server span with children is a checkpoint with descendants at
+	// the deployed distance 2, where every server span sits at an even depth).
+	Interior bool
 }
 
 // CoinU is the plan coin's value for a span id, in [0, 1): a fixed mix of the id (splitmix64's finaliser), the same in

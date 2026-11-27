@@ -6,14 +6,14 @@ coin of the span id (plan_coin: hash) and every other draw a function of the spa
     python3 tools/filter_replay.py --run /storage/royno7/stage3/runs/v12-steady-ebpf-s1   a cluster run's 100 % export (node-0; measure13.build)
     python3 tools/filter_replay.py --corpus FILE.pkl ...                                   a corpus pickled by another tool
     ... --dump DIR                                                                         the filtered corpus's events/decisions for the Go differential test
-    ... --headroom H --smooth K                                                            the filter's coin headroom (1.10) and both runs' table_smooth (6)
+    ... --headroom H --smooth K                                                            the filter's coin headroom (1.20) and both runs' table_smooth (6)
 
 The agent run (A) is the simulator's chosen-v2 sampler on every span (own trigger on the within-service latency, Span.wait), recording the
 thresholds b and the plan rates in force after each period.  Both agent runs use coin_source = span: every draw (the request budget's
 fraction, the outlier coin beyond N_need, the credit coin) is a function of the span id and the draw's number, so that two runs over
 different span sets make the same decision for the same span; what the filter changes is then only what it drops.  The filter (F) sees every span in the same order with the tables ONE PERIOD
 STALE (what the agent had in the period before: its poll is at most a second behind the agent, which applies the central's update at the
-period's start) and the higher plan rate of its two newest tables times the headroom (--headroom, 1.10); it passes roots, errors, spans over b WITHOUT
+period's start) and the higher plan rate of its two newest tables times the headroom (--headroom, 1.20); it passes roots, errors, spans over b WITHOUT
 the margin, spans the coin selects, and spans without an arrival (--no-arrival SHARE of them, at random); it counts what it drops per
 service and stamps the count on the next span it passes, and what is still uncounted at a period's end goes to the agent as a count
 record at that boundary (--no-count-records: it rides on the next passed span instead, which shows the drift that costs).  The agent run on the passed spans (B) must keep the same spans with the same reasons.  Reported: the spans
@@ -37,7 +37,13 @@ from slo_budget_sim.replay import replay  # noqa: E402
 from slo_budget_sim.sampler import BudgetConfig, BudgetSampler, coin_u, make_budget_arm  # noqa: E402
 
 
-RATE_HEADROOM = 1.10        # sdk/filter RateHeadroom (1.05 until 2026-11-26; --headroom overrides)
+RATE_HEADROOM = 1.20        # sdk/filter RateHeadroom (1.05 until 2026-11-26, 1.10 until 2026-11-27; --headroom overrides)
+PLAN_COIN = "span"          # span: the coin of the span id (today); trace_hash: the trace id's (the change set; --plan-coin)
+INTERIOR_EXPORT = False     # the change set: a server span with children is always exported (the agent keeps or records it)
+
+
+def _coin(s) -> float:
+    return coin_u(s.trace_id) if PLAN_COIN == "trace_hash" else coin_u(s.span_id)
 ARM = dict(plan_coin="hash", coin_source="span")
 
 
@@ -61,7 +67,7 @@ def stale_tables(tables, period, lag):
     return tables.get(k) if k in tables else None
 
 
-def filter_corpus(corpus, tables, margin_free=True, lag=1, no_arrival=0.0, seed=0, period=5.0, flush=True):
+def filter_corpus(corpus, tables, margin_free=True, lag=1, no_arrival=0.0, seed=0, period=5.0, flush=True, slack=0.0):
     """the spans the filter passes, in a corpus of their own (indexes renumbered), and the per-span outcome.  flush: the dropped counts
     still pending at a period's end go to the agent as count records at that boundary (corpus.count_records); without it they ride on
     the next passed span"""
@@ -92,14 +98,16 @@ def filter_corpus(corpus, tables, margin_free=True, lag=1, no_arrival=0.0, seed=
             bf[i] = b
             if b is None:
                 reason = "no_threshold"
-            elif s.own + s.wait > b:
+            elif s.own + s.wait > b * (1.0 - slack):      # slack: the filter's threshold sits that fraction below b
                 reason = "outlier"
             else:
                 rates = [t[1].get(s.service) for t in (t_now, t_prev) if t]
                 p = max((r for r in rates if r is not None), default=None)
                 pf[i] = p
-                if p is None or p >= 1.0 or coin_u(s.span_id) < min(1.0, RATE_HEADROOM * p):
+                if p is None or p >= 1.0 or _coin(s) < min(1.0, RATE_HEADROOM * p):
                     reason = "plan" if p is not None and p < 1.0 else "no_rate"
+                elif INTERIOR_EXPORT and s.children:        # an interior checkpoint: exported for the agent's decision
+                    reason = "interior"
                 else:
                     reason = None
         if reason is None:
@@ -148,11 +156,12 @@ def classify(sampler, period, lag, svc):
     return "ordinary"
 
 
-def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name="corpus", **cfg):
+def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name="corpus", slack=0.0, **cfg):
     sampler = Recorder(make_budget_arm("chosen-v2", **ARM, **cfg).cfg, name="chosen-v2")
     a = replay(corpus, sampler, v_star, cap, seed=seed)
     kept_a = {int(i): r for i, r in zip(a.kept_idx, a.kept_reason)}
-    fc, why, new, bf, pf = filter_corpus(corpus, sampler.tables, lag=lag, no_arrival=no_arrival, seed=seed, period=corpus.period, flush=flush)
+    fc, why, new, bf, pf = filter_corpus(corpus, sampler.tables, lag=lag, no_arrival=no_arrival, seed=seed, period=corpus.period, flush=flush,
+                                         slack=slack)
     sb = BudgetSampler(make_budget_arm("chosen-v2", **ARM, **cfg).cfg, name="chosen-v2")
     b = replay(fc, sb, v_star, cap, seed=seed)
     if dump:
@@ -176,7 +185,7 @@ def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name=
         t_a = sampler.tables.get(p - 1)
         b_a = (t_a[0].get((s.route, s.req_class, s.service)) or t_a[0].get((s.route, "*", s.service))) if t_a else None
         p_a = t_a[1].get(s.service) if t_a else None
-        p_f, u = pf.get(i), coin_u(s.span_id)
+        p_f, u = pf.get(i), _coin(s)
         cls = classify(sampler, p, lag, s.service)
         if kept_a[i] == "plan" and p_f is not None and p_a is not None and p_a > p_f:
             cls = "plan_rate_rose" + ("_at_cold_start" if sampler.tables and p - 1 - lag <= min(sampler.tables) else "")
@@ -197,7 +206,7 @@ def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name=
     fault = getattr(corpus, "fault_window", None)
 
     def split(pred):
-        c = {"roots": 0, "plan": 0, "outliers": 0, "errors": 0, "no_arrival": 0, "no_threshold": 0, "no_rate": 0, "dropped": 0, "spans": 0}
+        c = {"roots": 0, "plan": 0, "outliers": 0, "errors": 0, "no_arrival": 0, "no_threshold": 0, "no_rate": 0, "interior": 0, "dropped": 0, "spans": 0}
         for i, s in enumerate(spans):
             if not pred(s):
                 continue
@@ -217,7 +226,7 @@ def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name=
 
 
 def main() -> int:
-    global RATE_HEADROOM
+    global RATE_HEADROOM, PLAN_COIN, INTERIOR_EXPORT
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--synthetic", help="a simulator scenario (saturated, cascade, steady, ...)")
     ap.add_argument("--corpus", help="a pickled Corpus (with fault_window = (start, end) when it has one)")
@@ -229,10 +238,15 @@ def main() -> int:
     ap.add_argument("--no-count-records", action="store_true", help="no count record at the period's end: the counts ride on the next passed span")
     ap.add_argument("--dump", help="write <name>-all / <name>-filtered events and decisions here (the Go differential test)")
     ap.add_argument("--headroom", type=float, default=RATE_HEADROOM, help="the filter's coin headroom (sdk/filter RateHeadroom)")
+    ap.add_argument("--plan-coin", choices=("span", "trace_hash"), default=PLAN_COIN, help="the plan coin's input, as the agent's plan_coin")
+    ap.add_argument("--interior-export", action="store_true", help="the change set: the filter exports every server span with children")
     ap.add_argument("--smooth", type=int, default=BudgetConfig().table_smooth, help="threshold smoothing K of both agent runs (table_smooth)")
+    ap.add_argument("--slack", type=float, default=0.03, help="the filter's threshold slack: it passes spans over (1 - slack) x b (sdk/filter ThresholdSlack)")
     ap.add_argument("--out")
     a = ap.parse_args()
     RATE_HEADROOM = a.headroom
+    PLAN_COIN, INTERIOR_EXPORT = a.plan_coin, a.interior_export
+    ARM["plan_coin"] = "trace_hash" if PLAN_COIN == "trace_hash" else "hash"   # both agent replays draw the same coin as the filter
     if a.synthetic:
         from slo_budget_sim.synthetic import build_scenario
         corpus, _ = build_scenario(a.synthetic, a.seed)
@@ -259,9 +273,9 @@ def main() -> int:
     v_star = a.volume * n * corpus.period / dur
     name = a.synthetic or (os.path.basename(a.run.rstrip("/")) if a.run else os.path.basename(a.corpus))
     res = run(corpus, v_star, 1.25 * v_star, 1000 + a.seed, a.lag, a.no_arrival, flush=not a.no_count_records, dump=a.dump, name=name,
-              own_measure="within_service", table_smooth=a.smooth)
+              own_measure="within_service", table_smooth=a.smooth, slack=a.slack)
     res["source"] = name
-    res["rate_headroom"], res["table_smooth"] = a.headroom, a.smooth
+    res["rate_headroom"], res["table_smooth"], res["threshold_slack"] = a.headroom, a.smooth, a.slack
     print(json.dumps(res, indent=1))
     if a.out:
         json.dump(res, open(a.out, "w"), indent=1)

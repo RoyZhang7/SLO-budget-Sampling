@@ -15,6 +15,8 @@ type RequestState struct {
 	Budget0      int
 	BudgetByHost map[string]int // budget_scope local: per (request, host)
 	Flag         bool           // response-path flag: a span of this request was kept
+	KeptN        int            // records: spans of this request kept so far
+	RecCands     []*Span        // records: its interior spans not kept, waiting for the request's end
 }
 
 // Decision is what on_end returns: keep, the stamped p and the reason
@@ -83,6 +85,12 @@ type Sampler struct {
 
 	exhaustedReason string
 	Diag            []PeriodDiag
+
+	sh        shareState // the per-service budget and the records (shares.go)
+	recExp    float64    // records: EWMA of their cost per period (off V* before the split, or off the unbounded plan target)
+	hasRecExp bool
+	PeriodLen float64 // the period in seconds (the rate index's rates are spans per second)
+	CapUnits  float64 // the collector cap in span units (overdraft_limit headroom)
 }
 
 // NewSampler is BudgetSampler(cfg) + start_run(ctx): corpus facts (hosts,
@@ -110,6 +118,8 @@ func NewSampler(cfg Config, graph *CallGraph, routesSLO map[string]float64, host
 	}
 	s.Cal = cal
 	s.Cal.Within = s.within
+	s.Cal.RateIndex, s.Cal.RateAlpha, s.Cal.RateRatio = cfg.TableMode == "rate", cfg.RateAlpha, cfg.RateRatio
+	s.PeriodLen, s.CapUnits = 5.0, 1.25*vStar
 	if !s.calibrated && oracle == nil {
 		return nil, fmt.Errorf("oracle table requested but none provided")
 	}
@@ -176,10 +186,14 @@ func (s *Sampler) IsForced(spanID uint64) bool { return s.forced[spanID] }
 // window): the forced spend at p = 1 with the reason parent_late; the span was counted as seen when it was decided.
 func (s *Sampler) ForceKeep(sp *Span, req *RequestState) Decision {
 	delete(s.forced, sp.SpanID)
+	if s.sh.on {
+		return s.shareSpend(sp, req, 1.0, "parent_late", false)
+	}
 	return s.spend(sp, req, 1.0, "parent_late")
 }
 
 func (s *Sampler) resetCounters() {
+	s.sh.recN, s.sh.recCost = 0, 0
 	s.nseen = map[string]int{}
 	s.coinDropped = map[string]int{}
 	s.ndet = map[string]int{}
@@ -396,7 +410,13 @@ func (s *Sampler) decideSpan(sp *Span, req *RequestState) Decision {
 	svc := sp.Service
 	if s.Cfg.KeepParent && s.forced[sp.SpanID] { // the parent of a kept outlier
 		delete(s.forced, sp.SpanID)
+		if s.sh.on { // outside the shares: its expected count comes off V* before the split
+			return s.shareSpend(sp, req, 1.0, "parent", false)
+		}
 		return s.spend(sp, req, 1.0, "parent")
+	}
+	if s.sh.on {
+		return s.decideShare(sp, req)
 	}
 	outlier, miss := s.outlierTest(sp)
 	if outlier {
@@ -424,7 +444,11 @@ func (s *Sampler) decideSpan(sp *Span, req *RequestState) Decision {
 	if !ok {
 		p = s.Cfg.InitialPlanP
 	}
-	if s.Cfg.PlanCoin == "hash" {
+	if s.Cfg.PlanCoin == "trace_hash" {
+		if p <= 0.0 || s.planU(req) >= p {
+			return Decision{false, p, "plan_coin"}
+		}
+	} else if s.Cfg.PlanCoin == "hash" {
 		if p <= 0.0 || (p < 1.0 && CoinU(sp.SpanID) >= p) {
 			return Decision{false, p, "plan_coin"}
 		}
@@ -441,10 +465,22 @@ func (s *Sampler) OnEnd(sp *Span, req *RequestState) Decision {
 	s.svcHost[sp.Service] = sp.Host
 	if sp.IsRoot {
 		s.spansSvc.set(sp.Service, s.spansSvcGet(sp.Service)+float64(sp.DroppedBefore))
-		return s.decideRoot(sp, req)
+		d := s.decideRoot(sp, req)
+		if s.Cfg.Records != "none" {
+			s.closeRequest(sp, req, d.Keep)
+		}
+		return d
 	}
 	s.spansSvc.set(sp.Service, s.spansSvcGet(sp.Service)+1+float64(sp.DroppedBefore))
-	return s.decideSpan(sp, req)
+	d := s.decideSpan(sp, req)
+	if s.Cfg.Records != "none" {
+		if d.Keep {
+			req.KeptN++
+		} else if sp.Interior {
+			req.RecCands = append(req.RecCands, sp)
+		}
+	}
+	return d
 }
 
 // freezeSet is _freeze_set: services whose calibration is held for the next table.  A service
@@ -489,6 +525,13 @@ func (s *Sampler) freezeSet() map[string]bool {
 func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 	cfg, vStar := s.Cfg, s.VStar
 	if s.calibrated {
+		if cfg.TableMode == "rate" { // the services' arrival rates: spans per second this period, count records included
+			rates := map[string]float64{}
+			for _, svc := range s.spansSvc.keys {
+				rates[svc] = s.spansSvc.vals[svc] / s.PeriodLen
+			}
+			s.Cal.SetRates(rates)
+		}
 		if cfg.CalibSource == "frozen" {
 			s.frozen = s.freezeSet()
 			s.Cal.EndPeriod(s.frozen)
@@ -537,6 +580,14 @@ func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 			s.nExp.set(svc, n)
 		}
 	}
+	if cfg.Records != "none" {
+		rc := s.sh.recCost
+		if !s.hasRecExp {
+			s.recExp, s.hasRecExp = rc, true
+		} else {
+			s.recExp = (1-cfg.RateEwma)*s.recExp + cfg.RateEwma*rc
+		}
+	}
 	s.replan(vStar)
 	priorHits := 0
 	if s.calibrated {
@@ -561,6 +612,10 @@ func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 	}
 	s.Diag = append(s.Diag, PeriodDiag{Period: period, B: s.B, Requests: R, CollectorVolume: collectorVolume, Kept: s.keptTotal,
 		KeptOutlier: s.keptOutlier, NNeed: s.NNeed, ByReason: by, Frozen: frozen, PriorHits: priorHits, PlanPMean: pm})
+	s.sh.lastRecords = [2]float64{float64(s.sh.recN), s.sh.recCost} // the records' own line
+	if s.sh.on {
+		s.sharePlan(period)
+	}
 	s.resetCounters()
 }
 
@@ -584,7 +639,11 @@ func (s *Sampler) replan(vStar float64) {
 		if cfg.RootPolicy == "pin" {
 			roots = s.REXp
 		}
-		target = math.Max(cfg.OrdinaryFloor*vStar, vStar-roots-s.outExp)
+		recs := 0.0 // the records count in the arm's volume
+		if cfg.Records != "none" {
+			recs = s.recExp
+		}
+		target = math.Max(cfg.OrdinaryFloor*vStar, vStar-roots-s.outExp-recs)
 	} else {
 		perRequest := math.Max(cfg.OrdinaryFloor*s.B, cfg.PlanFill*(s.B-s.outExp/s.REXp))
 		target = perRequest * s.REXp
@@ -651,6 +710,7 @@ type ServiceDetail struct {
 	NSeen       int
 	CoinDropped int
 	Frozen      bool
+	SpansSeen   int // spans of the service seen this period, count records included
 }
 
 // PeriodDetail returns the ServiceDetail of every service seen in the current period (in the order seen); call it
@@ -662,7 +722,8 @@ func (s *Sampler) PeriodDetail() []ServiceDetail {
 	}
 	out := make([]ServiceDetail, 0, len(s.spansSvc.keys))
 	for _, svc := range s.spansSvc.keys {
-		d := ServiceDetail{Service: svc, B: map[TableKey]float64{}, NSeen: s.nseen[svc], CoinDropped: s.coinDropped[svc], Frozen: s.frozen[svc]}
+		d := ServiceDetail{Service: svc, B: map[TableKey]float64{}, NSeen: s.nseen[svc], CoinDropped: s.coinDropped[svc], Frozen: s.frozen[svc],
+			SpansSeen: int(s.spansSvc.vals[svc])}
 		if tab != nil {
 			for k, b := range tab.B {
 				if k.Service == svc {

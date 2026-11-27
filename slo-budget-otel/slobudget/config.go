@@ -79,6 +79,34 @@ type Config struct {
 	// period below the trigger, so a fault whose detection rate dips for a period stays frozen
 	// (Stage 3 default 3; 1 is the Stage 2c rule, released at the first).
 	FreezeRelease int `json:"freeze_release" mapstructure:"freeze_release"`
+	// The change set of 2026-11-27 (shares.go).  BudgetSplit: pool (today: host pools and N_need) | volume (each service's
+	// share of V* follows its span volume) | equal; slo is not ported (its weights read the threshold table in an order Go maps
+	// do not keep).  Borrow: none | across | save | overdraft | across+save | across+overdraft.  BorrowFloor: the ordinary
+	// spans a lender keeps; BorrowFloorFrac > 0: every service's ordinary sample keeps this fraction of its share, borrowers
+	// too, and it replaces BorrowFloor for lenders.  BorrowPeriods: D, the periods a saving lasts or an overdraft reaches.
+	// LendOutliersFirst: a service's own outliers come before what it lends.  OverdraftLimit: none | headroom, all services'
+	// overdraft room together at most the cap's headroom per period.  LendKeep (with BorrowFloorFrac > 0): frac, a lender
+	// keeps that fraction of its share; max, the larger of BorrowFloor spans and that fraction.
+	BudgetSplit       string  `json:"budget_split" mapstructure:"budget_split"`
+	Borrow            string  `json:"borrow" mapstructure:"borrow"`
+	BorrowFloor       float64 `json:"borrow_floor" mapstructure:"borrow_floor"`
+	BorrowFloorFrac   float64 `json:"borrow_floor_frac" mapstructure:"borrow_floor_frac"`
+	BorrowPeriods     int     `json:"borrow_periods" mapstructure:"borrow_periods"`
+	LendOutliersFirst bool    `json:"lend_outliers_first" mapstructure:"lend_outliers_first"`
+	OverdraftLimit    string  `json:"overdraft_limit" mapstructure:"overdraft_limit"`
+	LendKeep          string  `json:"lend_keep" mapstructure:"lend_keep"`
+	// TableMode: window (today: the last calib_window periods' quantiles) | rate, the threshold table indexed by the service's
+	// arrival rate (RateAlpha: an entry's update weight per period; RateRatio: a bucket per this factor in the rate).
+	TableMode string  `json:"table_mode" mapstructure:"table_mode"`
+	RateAlpha float64 `json:"rate_alpha" mapstructure:"rate_alpha"`
+	RateRatio float64 `json:"rate_ratio" mapstructure:"rate_ratio"`
+	// Records: none | interior_kept, a dropped interior span of a request with a kept span leaves as a record (ids, times,
+	// _br) charged CkptRecordCost spans, its bytes against a kept span's.
+	Records string `json:"records" mapstructure:"records"`
+	// RecordCharge: common, a record is charged to the budget as a whole (its expected cost per period comes off V* before the
+	// split, as the roots'); service, to its own service's share.  The unbounded arm (no budget) counts the records in its volume.
+	RecordCharge   string  `json:"record_charge" mapstructure:"record_charge"`
+	CkptRecordCost float64 `json:"ckpt_record_cost" mapstructure:"ckpt_record_cost"`
 }
 
 // DefaultConfig is BudgetConfig() with the Python defaults.
@@ -91,6 +119,8 @@ func DefaultConfig() Config {
 		OutlierCredit: "none", InitialBudget: 3.0, InitialPlanP: 0.15, PoolFactor: 1.0, BMin: 0.05, BMax: 64.0,
 		RateEwma: 0.5, OrdinaryFloor: 0.05, OutlierMargin: 0.1,
 		OutlierTrigger: "own", OwnMargin: 0.1, OwnMeasure: "handler", PlanCoin: "span", NNeedDecay: 0,
+		BudgetSplit: "pool", Borrow: "none", BorrowFloor: 20, BorrowPeriods: 2, OverdraftLimit: "none", LendKeep: "frac",
+		TableMode: "window", RateAlpha: 0.1, RateRatio: math.Sqrt2, Records: "none", CkptRecordCost: 81.0 / 564.0, RecordCharge: "common",
 	}
 }
 
@@ -135,8 +165,59 @@ func (c *Config) Validate() error {
 	if c.OwnMeasure != "handler" && c.OutlierTrigger != "own" {
 		return fmt.Errorf("own_measure within_service is a measure of the own trigger")
 	}
-	if c.PlanCoin != "span" && c.PlanCoin != "hash" {
-		return fmt.Errorf("plan_coin %q is not ported to Go (span or hash)", c.PlanCoin)
+	if c.PlanCoin != "span" && c.PlanCoin != "hash" && c.PlanCoin != "trace_hash" {
+		return fmt.Errorf("plan_coin %q is not ported to Go (span, hash or trace_hash)", c.PlanCoin)
+	}
+	switch c.BudgetSplit {
+	case "pool", "volume", "equal":
+	case "slo":
+		return fmt.Errorf("budget_split slo is not ported to Go (volume or equal)")
+	default:
+		return fmt.Errorf("unknown budget_split %q", c.BudgetSplit)
+	}
+	switch c.Borrow {
+	case "none", "across", "save", "overdraft", "across+save", "across+overdraft":
+	default:
+		return fmt.Errorf("unknown borrow %q", c.Borrow)
+	}
+	if c.Borrow != "none" && c.BudgetSplit == "pool" {
+		return fmt.Errorf("borrow applies to the per-service budget (budget_split volume | equal)")
+	}
+	if c.BudgetSplit != "pool" && c.Unbounded {
+		return fmt.Errorf("the per-service budget is a budget: not with unbounded")
+	}
+	if c.LendKeep != "frac" && c.LendKeep != "max" {
+		return fmt.Errorf("unknown lend_keep %q; frac or max", c.LendKeep)
+	}
+	if c.OverdraftLimit != "none" && c.OverdraftLimit != "headroom" {
+		return fmt.Errorf("unknown overdraft_limit %q; none or headroom", c.OverdraftLimit)
+	}
+	if c.BorrowFloorFrac < 0 || c.BorrowFloorFrac >= 1 {
+		return fmt.Errorf("borrow_floor_frac must be in [0, 1)")
+	}
+	if c.BorrowFloor < 0 || c.BorrowPeriods < 1 {
+		return fmt.Errorf("borrow_floor must be >= 0 and borrow_periods >= 1")
+	}
+	if c.TableMode != "window" && c.TableMode != "rate" {
+		return fmt.Errorf("unknown table_mode %q", c.TableMode)
+	}
+	if c.RateAlpha <= 0 || c.RateAlpha > 1 || c.RateRatio <= 1 {
+		return fmt.Errorf("rate_alpha must be in (0, 1] and rate_ratio > 1")
+	}
+	if c.Records != "none" && c.Records != "interior_kept" {
+		return fmt.Errorf("unknown records %q", c.Records)
+	}
+	if c.RecordCharge != "common" && c.RecordCharge != "service" {
+		return fmt.Errorf("unknown record_charge %q; common or service", c.RecordCharge)
+	}
+	if c.Records != "none" && c.BudgetSplit == "pool" && !c.Unbounded {
+		return fmt.Errorf("records need the per-service budget (budget_split volume | equal) or the unbounded arm")
+	}
+	if c.Records != "none" && c.BudgetSplit == "pool" && c.RecordCharge != "common" {
+		return fmt.Errorf("the unbounded arm has no shares: record_charge must be common")
+	}
+	if c.CkptRecordCost <= 0 || c.CkptRecordCost > 1 {
+		return fmt.Errorf("ckpt_record_cost must be in (0, 1]")
 	}
 	if c.CoinSource == "" {
 		c.CoinSource = "rng"

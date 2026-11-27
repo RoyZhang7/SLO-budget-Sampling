@@ -97,8 +97,11 @@ from .ttable import PRIORS, Calibrator
 ROOT_POLICIES = ("pin", "on_demand", "record", "plan")
 OUTLIER_TRIGGERS = ("own", "duration")
 OUTLIER_POLICIES = ("nneed", "first", "nneed_when_ahead")
+BUDGET_SPLITS = ("pool", "slo", "volume", "equal")
+BORROW_RULES = ("none", "across", "save", "overdraft", "across+save", "across+overdraft")
 OWN_MEASURES = ("handler", "within_service")
-PLAN_COINS = ("span", "trace", "hash")
+PLAN_COINS = ("span", "trace", "hash", "trace_hash")
+RECORD_RULES = ("none", "interior_kept")
 
 HASH_BITS = 53
 
@@ -138,6 +141,21 @@ COIN_SOURCES = ("rng", "span")
 CREDIT_POLICIES = ("none", "credit", "reserve")
 
 
+def _maxmin(total: float, claims: dict) -> dict:
+    """Max-min fair shares of `total` over `claims` (equal parts, each capped at its claim), in the claims' order by size."""
+    got = {s: 0.0 for s in claims}
+    left, need = total, {s: x for s, x in claims.items() if x > 1e-9}
+    while left > 1e-9 and need:
+        part = left / len(need)
+        for s in sorted(need, key=lambda x: need[x]):
+            g = min(part, need[s])
+            got[s] += g
+            need[s] -= g
+            left -= g
+        need = {s: x for s, x in need.items() if x > 1e-9}
+    return got
+
+
 @dataclass
 class RunContext:
     corpus: Corpus
@@ -150,7 +168,7 @@ class RunContext:
 class RequestState:
     """Per-request state that rides in baggage (plus a few bookkeeping fields)."""
     __slots__ = ("trace_id", "route", "cls", "budget", "budget0", "budget_by_host",
-                 "deadline", "head_keep", "head_p", "flag", "credit_used", "plan_u")
+                 "deadline", "head_keep", "head_p", "flag", "credit_used", "plan_u", "kept_n", "rec_cands")
 
     def __init__(self, trace_id: int, route: str, cls: str):
         self.trace_id = trace_id
@@ -165,6 +183,8 @@ class RequestState:
         self.flag = False            # response-path flag: a span of this request was kept
         self.credit_used = 0         # credit / reserve spans this request has used
         self.plan_u = 0.0            # the trace's plan value (plan_coin = trace), drawn at the root
+        self.kept_n = 0              # records: spans of this request kept so far
+        self.rec_cands = []          # records: its interior spans not kept, waiting for the request's end
 
 
 class Sampler:
@@ -219,6 +239,11 @@ class BudgetConfig:
     alpha: float = 0.5              # refill damping
     calib_q: float = 0.95           # calibration percentile for T_i
     calib_window: int = 2           # periods of kept spans used for calibration
+    table_mode: str = "window"      # window (today) | rate: the threshold table indexed by the service's arrival rate (item 3)
+    rate_alpha: float = 0.1         # table_mode rate: the entry's update weight per period
+    rate_ratio: float = 2 ** 0.5    # table_mode rate: a bucket per this factor in the arrival rate
+    records: str = "none"           # none | interior_kept: a dropped interior span of a request with a kept span leaves as a record
+    ckpt_record_cost: float = 81 / 564   # a record's cost in spans: its OTLP bytes (ids, times, _br) against a kept span's
     table_smooth: int = 6           # the published b: mean of the last K calibrations (1: the latest alone); the freeze is kept;
                                     # 6 since 2026-11-26 (the smoothing study; 1 was today's 5-second recalculation)
     min_class_samples: int = 20     # class key falls back to the route key below this
@@ -265,6 +290,19 @@ class BudgetConfig:
     pool_follow_demand: bool = False  # each period the hosts' pools are reassigned in proportion to last period's outlier
                                       # demand (outliers detected per host), total unchanged, pool_demand_floor share each
     pool_demand_floor: float = 0.05
+    # the per-service budget (2026-11-26 22:20 EST): see BudgetSampler._decide_share and _share_plan
+    budget_split: str = "pool"      # pool (today) | slo | volume | equal: one share of the target per service
+    borrow: str = "none"            # none | across | save | overdraft | across+save (per-service budget only)
+    borrow_floor: int = 20           # across: the ordinary spans per period a lender keeps
+    lend_outliers_first: bool = False   # a service's own outliers come before what it lends (lending takes ordinary spans only)
+    lend_keep: str = "frac"            # frac | max: with borrow_floor_frac > 0 a lender keeps that fraction of its share (frac),
+                                       # or the larger of borrow_floor spans and that fraction (max)
+    overdraft_limit: str = "none"      # none | headroom: all services' overdraft room together at most cap - V* per period
+    record_charge: str = "common"      # common | service: a record is charged to the budget as a whole (its expected cost per
+                                       # period comes off V* before the split, as the roots'), or to its own service's share
+    borrow_floor_frac: float = 0.0   # > 0: every service's ordinary sample keeps this fraction of its share (borrowers too),
+                                     # and a lender keeps its outlier demand plus this fraction (replaces borrow_floor)
+    borrow_periods: int = 2          # save: periods an unspent share is kept; overdraft: periods of share spent ahead
     b_min: float = 0.05             # B below 1 means most requests get budget 0 (root only)
     b_max: float = 64.0
     rate_ewma: float = 0.5          # smoothing of expected requests / counts
@@ -308,10 +346,40 @@ class BudgetConfig:
             raise ValueError("n_need_decay must be in [0, 1)")
         if int(self.table_smooth) < 1:
             raise ValueError("table_smooth must be >= 1")
+        if self.table_mode not in ("window", "rate"):
+            raise ValueError(f"unknown table_mode {self.table_mode}")
+        if not 0.0 < self.rate_alpha <= 1.0 or self.rate_ratio <= 1.0:
+            raise ValueError("rate_alpha must be in (0, 1] and rate_ratio > 1")
+        if self.records not in RECORD_RULES:
+            raise ValueError(f"unknown records {self.records}; choose from {RECORD_RULES}")
+        if self.records != "none" and self.budget_split == "pool" and not self.unbounded:
+            raise ValueError("records need the per-service budget (budget_split slo | volume | equal) or the unbounded arm")
+        if self.records != "none" and self.budget_split == "pool" and self.record_charge != "common":
+            raise ValueError("the unbounded arm has no shares: record_charge must be common")
+        if not 0.0 < self.ckpt_record_cost <= 1.0:
+            raise ValueError("ckpt_record_cost must be in (0, 1]")
         if self.outlier_policy not in OUTLIER_POLICIES:
             raise ValueError(f"unknown outlier_policy {self.outlier_policy}; choose from {OUTLIER_POLICIES}")
         if not 0.0 <= self.pool_demand_floor < 1.0:
             raise ValueError("pool_demand_floor must be in [0, 1)")
+        if self.budget_split not in BUDGET_SPLITS:
+            raise ValueError(f"unknown budget_split {self.budget_split}; choose from {BUDGET_SPLITS}")
+        if self.borrow not in BORROW_RULES:
+            raise ValueError(f"unknown borrow {self.borrow}; choose from {BORROW_RULES}")
+        if self.borrow != "none" and self.budget_split == "pool":
+            raise ValueError("borrow applies to the per-service budget (budget_split slo | volume | equal)")
+        if self.budget_split != "pool" and self.unbounded:
+            raise ValueError("the per-service budget is a budget: not with unbounded")
+        if self.record_charge not in ("service", "common"):
+            raise ValueError(f"unknown record_charge {self.record_charge}; service or common")
+        if self.lend_keep not in ("frac", "max"):
+            raise ValueError(f"unknown lend_keep {self.lend_keep}; frac or max")
+        if self.overdraft_limit not in ("none", "headroom"):
+            raise ValueError(f"unknown overdraft_limit {self.overdraft_limit}; none or headroom")
+        if not 0.0 <= self.borrow_floor_frac < 1.0:
+            raise ValueError("borrow_floor_frac must be in [0, 1)")
+        if self.borrow_floor < 0 or self.borrow_periods < 1:
+            raise ValueError("borrow_floor must be >= 0 and borrow_periods >= 1")
 
 
 def _growth(rule: str):
@@ -345,6 +413,7 @@ class BudgetSampler(Sampler):
         self.calibrated = cfg.calib_source != "oracle"
         self._within = cfg.own_measure == "within_service"
         self.cal = Calibrator(corpus.graph, corpus.routes_slo, q=cfg.calib_q, smooth=cfg.table_smooth,
+                              rate_index=cfg.table_mode == "rate", rate_alpha=cfg.rate_alpha, rate_ratio=cfg.rate_ratio,
                               min_class_samples=cfg.min_class_samples,
                               window=cfg.calib_window, use_class=cfg.use_class,
                               prior=cfg.cold_prior if self.calibrated else "none", within=self._within)
@@ -353,6 +422,7 @@ class BudgetSampler(Sampler):
         if not self.calibrated and ctx.oracle.within != self._within:
             raise ValueError("the oracle table is on another own_measure")
         self.record_cost = cfg.record_cost
+        self.ckpt_record_cost = cfg.ckpt_record_cost
         self._flag_reasons = ({"outlier", "escalate", "parent", "credit", "reserve"} if cfg.root_flag_on == "outlier"
                               else {"outlier", "escalate", "parent", "credit", "reserve", "plan"})
         n_svc = max(1, len(corpus.services()))
@@ -384,9 +454,13 @@ class BudgetSampler(Sampler):
         self._elapsed: dict[int, float] = {}
         self._forced: set[int] = set()
         self._frozen: set[str] = set()
+        self.rec_exp: float | None = None            # records: EWMA of their cost per period (off V* before the split, or
+                                                     # off the unbounded arm's plan target)
         self._healthy_rate: dict[str, float] = {}
         self._quiet: dict[str, int] = {}             # frozen services: consecutive periods below the trigger
         self._period_idx = 0                         # the current period's index (pace of the spend)
+        if cfg.budget_split != "pool":
+            self._share_init()
         self._t = corpus.t0
         self._reset_counters()
         self._exhausted_reason = ""
@@ -396,6 +470,8 @@ class BudgetSampler(Sampler):
         self._ndet: dict[str, int] = {}      # outliers detected (including those refused by budget / pool)
         self._ndet_host: dict[str, int] = {}  # the same per host: the outlier demand the pools may follow
         self._spans_svc: dict[str, int] = {}
+        self._releases: list = []                       # records released at a request's end, drained by the replay
+        self._rec_n, self._rec_cost = 0, 0.0             # records and their cost this period
         self._spans_host: dict[str, int] = {}
         self._requests = 0
         self._kept_outlier = 0
@@ -606,7 +682,11 @@ class BudgetSampler(Sampler):
             return self._spend(span, req, 1.0, "escalate")
         if cfg.keep_parent and span.idx in self._forced:
             self._forced.discard(span.idx)
+            if cfg.budget_split != "pool":        # outside the shares: its expected count comes off V* before the split
+                return self._share_spend(span, req, 1.0, "parent", charge=False)
             return self._spend(span, req, 1.0, "parent")
+        if cfg.budget_split != "pool":
+            return self._decide_share(span, req)
         outlier, miss = self._outlier_test(span)
         if outlier:
             self._ndet[svc] = self._ndet.get(svc, 0) + 1
@@ -638,8 +718,8 @@ class BudgetSampler(Sampler):
                 self._forced.add(span.parent_idx)
             return keep, p, reason
         p = self._plan_p.get(svc, cfg.initial_plan_p) * self._plan_scale.get(span.host, 1.0)
-        if cfg.plan_coin == "trace":
-            if p <= 0.0 or req.plan_u >= p:     # the trace's value: a sampled request keeps its ordinary spans together
+        if cfg.plan_coin in ("trace", "trace_hash"):
+            if p <= 0.0 or self._plan_u(req) >= p:     # the trace's value: a sampled request keeps its ordinary spans together
                 return False, p, "plan_coin"
         elif cfg.plan_coin == "hash":
             if p <= 0.0 or (p < 1.0 and coin_u(span.span_id) >= p):
@@ -647,6 +727,243 @@ class BudgetSampler(Sampler):
         elif p <= 0.0 or (p < 1.0 and self.rng.random() >= p):
             return False, p, "plan_coin"
         return self._spend(span, req, p, "plan")
+
+    # -- the per-service budget -----------------------------------------------------------------------------------------------
+    def _share_init(self) -> None:
+        svcs = list(self.ctx.corpus.services())
+        n = max(1, len(svcs))
+        v = self.ctx.v_star
+        self._sh_base = {s: v / n for s in svcs}       # S_i: the service's share of the period's target
+        self._sh_lent = {s: 0.0 for s in svcs}         # across: what the service lends this period (taken from its ordinary sample)
+        self._sh_alloc = {s: 0.0 for s in svcs}        # across: what it borrows this period (for outliers)
+        self._sh_extra = {s: 0.0 for s in svcs}        # what its outliers may use beyond its own share (borrowed, saved, overdraft)
+        self._sh_ord = {s: v / n for s in svcs}        # the ordinary sample's allowance this period
+        self._sh_cut = {s: 0.0 for s in svcs}          # non-error outliers with a smaller miss are refused this period
+        self._sh_o_exp: dict[str, float] = {}           # EWMA of the outlier demand per period
+        self._sh_n_exp: dict[str, float] = {}           # EWMA of the ordinary spans seen per period
+        self._sh_bank: dict[str, list] = {s: [] for s in svcs}   # save: [period, amount] of unspent own share
+        self._sh_debt = {s: 0.0 for s in svcs}         # overdraft: own share spent ahead, repaid from later ordinary samples
+        self._sh_root_exp: float | None = None          # EWMA of the root keeps per period (they stay outside the shares)
+        self._sh_r_exp: dict[str, float] = {}           # records: EWMA of each service's record cost per period
+        self._sh_par_exp: float | None = None           # keep_parent: EWMA of the forced parents kept per period (off V*)
+        self._sh_reset()
+
+    def _sh_reset(self) -> None:
+        self._sh_spent: dict[str, int] = {}
+        self._sh_spent_out: dict[str, int] = {}
+        self._sh_spent_ord: dict[str, int] = {}
+        self._sh_dem: dict[str, int] = {}
+        self._sh_err: dict[str, int] = {}
+        self._sh_miss: dict[str, list] = {}
+        self._sh_seen_ord: dict[str, int] = {}
+        self._sh_rec: dict[str, float] = {}
+
+    def _share_spend(self, span: Span, req: RequestState, p: float, reason: str, charge: bool = True) -> tuple[bool, float, str]:
+        """A keep under the per-service budget: the request budget as today, then the bookkeeping of _account; `charge`
+        False keeps the span outside the shares (a forced parent)."""
+        if self.cfg.budget_scope == "local":
+            b = req.budget_by_host.get(span.host, req.budget0)
+            if b <= 0:
+                return False, p, "budget"
+            req.budget_by_host[span.host] = b - 1
+        else:
+            if req.budget <= 0:
+                return False, p, "budget"
+            req.budget -= 1
+        svc = span.service
+        if charge:
+            self._sh_spent[svc] = self._sh_spent.get(svc, 0) + 1
+        return self._account(span, req, p, reason)
+
+    def _decide_share(self, span: Span, req: RequestState) -> tuple[bool, float, str]:
+        """Outliers first (errors, then the largest misses), then the ordinary sample, within the service's share."""
+        cfg = self.cfg
+        svc = span.service
+        own = self._sh_base.get(svc, 0.0) - self._sh_lent.get(svc, 0.0)
+        spent = self._sh_spent.get(svc, 0)
+        outlier, miss = self._outlier_test(span)
+        if outlier:
+            self._ndet[svc] = self._ndet.get(svc, 0) + 1
+            self._sh_dem[svc] = self._sh_dem.get(svc, 0) + 1
+            if not span.status_ok:
+                self._sh_err[svc] = self._sh_err.get(svc, 0) + 1
+            else:
+                self._sh_miss.setdefault(svc, []).append(miss)
+                if miss < self._sh_cut.get(svc, 0.0):
+                    return False, 0.0, "cutoff"
+            floor = cfg.borrow_floor_frac * self._sh_base.get(svc, 0.0)
+            own_o = self._sh_base.get(svc, 0.0) if cfg.lend_outliers_first else own
+            if spent >= own_o + self._sh_extra.get(svc, 0.0) - max(0.0, floor - self._sh_spent_ord.get(svc, 0)):
+                return False, 0.0, "share"
+            keep, p, reason = self._share_spend(span, req, 1.0, "outlier")
+            if keep:
+                self._sh_spent_out[svc] = self._sh_spent_out.get(svc, 0) + 1
+                if cfg.keep_parent and span.parent_idx >= 0:
+                    self._forced.add(span.parent_idx)
+            return keep, p, reason
+        self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + 1
+        p = self._plan_p.get(svc, cfg.initial_plan_p)
+        if cfg.plan_coin in ("trace", "trace_hash"):
+            if p <= 0.0 or self._plan_u(req) >= p:
+                return False, p, "plan_coin"
+        elif cfg.plan_coin == "hash":
+            if p <= 0.0 or (p < 1.0 and coin_u(span.span_id) >= p):
+                return False, p, "plan_coin"
+        elif p <= 0.0 or (p < 1.0 and self.rng.random() >= p):
+            return False, p, "plan_coin"
+        # what is left of the share after the outliers, and the planned ordinary allowance
+        floor = cfg.borrow_floor_frac * self._sh_base.get(svc, 0.0)
+        s_ord = self._sh_spent_ord.get(svc, 0)
+        if s_ord >= self._sh_ord.get(svc, 0.0) or (spent >= own and (s_ord >= floor or spent >= own + self._sh_extra.get(svc, 0.0))):
+            return False, p, "share"
+        keep, p2, reason = self._share_spend(span, req, p, "plan")
+        if keep:
+            self._sh_spent_ord[svc] = self._sh_spent_ord.get(svc, 0) + 1
+        return keep, p2, reason
+
+    def _share_weights(self, svcs: list[str]) -> dict[str, float]:
+        split = self.cfg.budget_split
+        if split == "volume":
+            w = {s: max(0.0, self.N_exp.get(s, 0.0)) for s in svcs}
+        elif split == "slo":
+            acc: dict[str, list] = {}
+            for (route, cls, s), bv in (self.cal.b.items() if self.calibrated else ()):
+                if bv is not None and bv > 0:
+                    acc.setdefault(s, []).append(bv)
+            b = {s: sum(v) / len(v) for s, v in acc.items()}
+            fill = (sorted(b.values())[len(b) // 2] if b else 1.0)
+            w = {s: b.get(s, fill) for s in svcs}
+        else:
+            w = {s: 1.0 for s in svcs}
+        tot = sum(w.values())
+        if tot <= 0:
+            return {s: 1.0 / max(1, len(svcs)) for s in svcs}
+        return {s: x / tot for s, x in w.items()}
+
+    def _share_plan(self, period: int) -> None:
+        """The period's bookkeeping against the shares (saving, overdraft) and the next period's shares, lending,
+        allowances, miss cutoffs and ordinary rates."""
+        cfg, v_star, a = self.cfg, self.ctx.v_star, self.cfg.rate_ewma
+        D, F = cfg.borrow_periods, cfg.borrow_floor
+        save = cfg.borrow in ("save", "across+save")
+        across = cfg.borrow in ("across", "across+save", "across+overdraft")
+        over_ok = cfg.borrow in ("overdraft", "across+overdraft")
+        frac = cfg.borrow_floor_frac
+        svcs = sorted(set(self._sh_base) | set(self._spans_svc))
+        # this period's allowances, for the record (base, lent, borrowed, extra for outliers, ordinary allowance)
+        cur = {s: (self._sh_base.get(s, 0.0), self._sh_lent.get(s, 0.0), self._sh_alloc.get(s, 0.0), self._sh_extra.get(s, 0.0),
+                   self._sh_ord.get(s, 0.0)) for s in svcs}
+        roots = self._kept_by_reason.get("root", 0)
+        self._sh_root_exp = float(roots) if self._sh_root_exp is None else (1 - a) * self._sh_root_exp + a * roots
+        common = cfg.record_charge == "common"
+        parents = self._kept_by_reason.get("parent", 0)
+        self._sh_par_exp = float(parents) if self._sh_par_exp is None else (1 - a) * self._sh_par_exp + a * parents
+        for s in svcs:
+            d, n = self._sh_dem.get(s, 0), self._sh_seen_ord.get(s, 0)
+            self._sh_o_exp[s] = float(d) if s not in self._sh_o_exp else (1 - a) * self._sh_o_exp[s] + a * d
+            self._sh_n_exp[s] = float(n) if s not in self._sh_n_exp else (1 - a) * self._sh_n_exp[s] + a * n
+            rc = self._sh_rec.get(s, 0.0)
+            self._sh_r_exp[s] = rc if s not in self._sh_r_exp else (1 - a) * self._sh_r_exp[s] + a * rc
+        # this period against its own share (base minus lent): borrowed first, then the bank, then the overdraft
+        for s in svcs:
+            own = self._sh_base.get(s, 0.0) - self._sh_lent.get(s, 0.0)
+            over = self._sh_spent.get(s, 0) - own
+            bank = self._sh_bank.setdefault(s, [])
+            if over > 0:
+                over -= min(over, self._sh_alloc.get(s, 0.0))
+                while over > 1e-9 and bank:
+                    take = min(over, bank[0][1])
+                    bank[0][1] -= take
+                    over -= take
+                    if bank[0][1] <= 1e-9:
+                        bank.pop(0)
+                if over_ok:
+                    self._sh_debt[s] = self._sh_debt.get(s, 0.0) + max(0.0, over)
+            else:
+                under = -over
+                if over_ok and self._sh_debt.get(s, 0.0) > 0:
+                    repay = min(self._sh_debt[s], under)
+                    self._sh_debt[s] -= repay
+                    under -= repay
+                if save and under > 0:
+                    bank.append([period, under])
+            if save:
+                self._sh_bank[s] = [e for e in bank if e[0] > period - D]     # usable for D periods after the one it was left in
+        # the next period's shares
+        # what stays outside the shares and comes off V* before the split: the roots, the records (record_charge common)
+        # and the forced parents (keep_parent), each as its expected amount per period
+        off = self._sh_root_exp or 0.0
+        if common:
+            off += self.rec_exp or 0.0
+        if cfg.keep_parent:
+            off += self._sh_par_exp or 0.0
+        v_eff = max(cfg.ordinary_floor * v_star, v_star - off)
+        w = self._share_weights(svcs)
+        base = {s: v_eff * w[s] for s in svcs}
+        alloc = {s: 0.0 for s in svcs}
+        lent = {s: 0.0 for s in svcs}
+        if across:
+            dem = {s: self._sh_dem.get(s, 0) for s in svcs}
+            deficit = {s: dem[s] - base[s] for s in svcs if dem[s] > base[s]}
+            keep = {s: (F if frac <= 0 else (max(F, frac * base[s]) if cfg.lend_keep == "max" else frac * base[s])) for s in svcs}
+            lendable = {s: max(0.0, base[s] - dem[s] - keep[s]) for s in svcs if s not in deficit}
+            pool = sum(lendable.values())
+            if deficit and pool > 0:
+                left, need = pool, dict(deficit)                   # max-min fair: equal parts, capped at each deficit
+                while left > 1e-9 and need:
+                    part = left / len(need)
+                    for s in sorted(need, key=lambda x: need[x]):
+                        g = min(part, need[s])
+                        alloc[s] += g
+                        need[s] -= g
+                        left -= g
+                    need = {s: x for s, x in need.items() if x > 1e-9}
+                used = pool - left
+                for s, x in lendable.items():
+                    lent[s] = x * used / pool
+        room = {s: (max(0.0, D * base[s] - self._sh_debt.get(s, 0.0)) if over_ok else 0.0) for s in svcs}
+        if over_ok and cfg.overdraft_limit == "headroom":
+            H = max(0.0, self.ctx.cap - v_star)
+            own_next = {s: (base[s] if cfg.lend_outliers_first else base[s] - lent[s]) for s in svcs}
+            need = {s: min(room[s], self._sh_dem.get(s, 0) - own_next[s] - alloc[s]) for s in svcs}
+            need = {s: x for s, x in need.items() if x > 1e-9}
+            got = _maxmin(H, need)
+            left = H - sum(got.values())
+            rest = {s: room[s] for s in svcs if s not in need and room[s] > 1e-9}
+            got.update(_maxmin(left, rest))
+            room = {s: got.get(s, 0.0) for s in svcs}
+        for s in svcs:
+            debt = self._sh_debt.get(s, 0.0)
+            if common:
+                ordv = max(frac * base[s], base[s] - lent[s] - self._sh_o_exp.get(s, 0.0) - debt)
+            else:
+                ordv = max(frac * base[s], base[s] - lent[s] - self._sh_o_exp.get(s, 0.0) - self._sh_r_exp.get(s, 0.0) - debt)
+            extra = alloc[s]
+            if save:
+                extra += sum(e[1] for e in self._sh_bank.get(s, []))
+            if over_ok:
+                extra += room[s]
+            self._sh_base[s], self._sh_lent[s], self._sh_alloc[s], self._sh_extra[s], self._sh_ord[s] = base[s], lent[s], alloc[s], extra, ordv
+            # outliers first: if last period's non-error outliers would not fit what the outliers have, keep the largest misses
+            o_room = (base[s] if cfg.lend_outliers_first else base[s] - lent[s]) + extra - ordv - self._sh_err.get(s, 0)
+            misses = sorted(self._sh_miss.get(s, []), reverse=True)
+            k = int(o_room)
+            if k >= len(misses):
+                self._sh_cut[s] = 0.0
+            elif k <= 0:
+                self._sh_cut[s] = float("inf")
+            else:
+                self._sh_cut[s] = misses[k - 1]
+            self._plan_p[s] = min(1.0, ordv / max(1.0, self._sh_n_exp.get(s, 0.0)))
+        # the period's record: its allowances, what it kept (outliers, ordinary), the outlier demand, and the debt and the bank
+        # left after its bookkeeping
+        self._diag[-1]["share"] = {s: (round(cur[s][0], 3), round(cur[s][1], 3), round(cur[s][2], 3), round(cur[s][3], 3),
+                                      round(cur[s][4], 3), self._sh_spent_out.get(s, 0), self._sh_spent_ord.get(s, 0),
+                                      self._sh_dem.get(s, 0), round(self._sh_debt.get(s, 0.0), 3),
+                                      round(sum(e[1] for e in self._sh_bank.get(s, [])), 3)) for s in svcs}
+        self._diag[-1]["off_v_star"] = (round(self._sh_root_exp, 3), round(self.rec_exp or 0.0, 3) if common else 0.0,
+                                       round(self._sh_par_exp, 3) if cfg.keep_parent else 0.0)
+        self._sh_reset()
 
     def _ahead_of_pace(self, host: str) -> bool:
         """Has the host spent more of its pool than the elapsed share of the period (outlier_policy nneed_when_ahead)?"""
@@ -673,9 +990,45 @@ class BudgetSampler(Sampler):
         self._svc_host[span.service] = span.host
         if span.parent_idx < 0:
             self._spans_svc[span.service] = self._spans_svc.get(span.service, 0) + span.dropped_before
-            return self._decide_root(span, req)
+            out = self._decide_root(span, req)
+            if self.cfg.records != "none":
+                self._close_request(span, req, out[0])
+            return out
         self._spans_svc[span.service] = self._spans_svc.get(span.service, 0) + 1 + span.dropped_before
-        return self._decide_span(span, req)
+        out = self._decide_span(span, req)
+        if self.cfg.records != "none":
+            if out[0]:
+                req.kept_n += 1
+            elif span.children:
+                req.rec_cands.append(span)
+        return out
+
+    def _plan_u(self, req: RequestState) -> float:
+        """The request's plan value: drawn at its root (plan_coin trace), or the hash of its trace id (trace_hash), so that
+        every agent that sees the request draws the same coin."""
+        return coin_u(req.trace_id) if self.cfg.plan_coin == "trace_hash" else req.plan_u
+
+    def _close_request(self, root: Span, req: RequestState, root_kept: bool) -> None:
+        """records interior_kept: at the request's end (its root ends last), every interior span that was not kept leaves as a
+        record if a span of the request was kept; each record is charged to its service's share."""
+        cands = req.rec_cands
+        if not root_kept and root.children:
+            cands = cands + [root]
+        if (req.kept_n > 0 or root_kept) and cands:
+            c = self.cfg.ckpt_record_cost
+            for sp in cands:
+                self._releases.append((sp.idx, True, 1.0, "ckpt_record"))
+                if self.cfg.budget_split != "pool":
+                    if self.cfg.record_charge == "service":
+                        self._sh_spent[sp.service] = self._sh_spent.get(sp.service, 0) + c
+                    self._sh_rec[sp.service] = self._sh_rec.get(sp.service, 0.0) + c
+                self._rec_n += 1
+                self._rec_cost += c
+        req.rec_cands = []
+
+    def take_releases(self) -> list[tuple[int, bool, float, str]]:
+        out, self._releases = self._releases, []
+        return out
 
     # -- period boundary: calibration, refill, pools, plan -----------------------
     def _freeze_set(self) -> set[str]:
@@ -726,13 +1079,14 @@ class BudgetSampler(Sampler):
     def on_period_end(self, period: int, collector_volume: float) -> None:
         cfg, v_star = self.cfg, self.ctx.v_star
         if self.calibrated:
+            rates = ({s: n / self.ctx.corpus.period for s, n in self._spans_svc.items()} if cfg.table_mode == "rate" else None)
             if cfg.calib_source == "frozen":
                 self._frozen = self._freeze_set()
-                self.cal.end_period(self._frozen)
+                self.cal.end_period(self._frozen, rates)
             else:
                 if cfg.n_need_healthy:
                     self._track_healthy_rates()
-                self.cal.end_period()
+                self.cal.end_period(None, rates)
         R = self._requests
         if R > 0:
             self.R_exp = float(R) if self.R_exp is None else (1 - cfg.rate_ewma) * self.R_exp + cfg.rate_ewma * R
@@ -767,6 +1121,9 @@ class BudgetSampler(Sampler):
         for svc, n in self._spans_svc.items():
             prev = self.N_exp.get(svc)
             self.N_exp[svc] = float(n) if prev is None else (1 - cfg.rate_ewma) * prev + cfg.rate_ewma * n
+        if cfg.records != "none":
+            rc = self._rec_cost
+            self.rec_exp = float(rc) if self.rec_exp is None else (1 - cfg.rate_ewma) * self.rec_exp + cfg.rate_ewma * rc
         self._replan(v_star)
         debt = dict(self._debt)
         self._plan_scale = self._repayment(debt) if cfg.outlier_credit == "credit" else {}
@@ -778,6 +1135,10 @@ class BudgetSampler(Sampler):
                            "plan_scale_min": min(self._plan_scale.values()) if self._plan_scale else 1.0,
                            "T_ratio": self._t_ratio(), "frozen": sorted(self._frozen), "prior_hits": prior_hits})
         self.cal.prior_hits = 0
+        if cfg.records != "none":
+            self._diag[-1]["records"] = (self._rec_n, round(self._rec_cost, 3))
+        if cfg.budget_split != "pool":
+            self._share_plan(period)
         if cfg.n_need_decay > 0.0:
             carry = {svc: n * cfg.n_need_decay for svc, n in self._nseen.items()}
             self._reset_counters()
@@ -832,7 +1193,8 @@ class BudgetSampler(Sampler):
             return
         if cfg.unbounded or cfg.outlier_policy == "first":
             roots = self.R_exp if cfg.root_policy == "pin" else 0.0
-            target = max(cfg.ordinary_floor * v_star, v_star - roots - self.out_exp)
+            recs = (self.rec_exp or 0.0) if cfg.records != "none" else 0.0      # the records count in the arm's volume
+            target = max(cfg.ordinary_floor * v_star, v_star - roots - self.out_exp - recs)
         else:
             # a request keeps Binomial(spans, p) ordinary spans; aiming below B
             # keeps the budget from truncating the plan (which would bias 1/p)

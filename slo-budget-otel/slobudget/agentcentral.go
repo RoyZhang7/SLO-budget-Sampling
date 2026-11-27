@@ -29,7 +29,39 @@ type CentralUpdate struct {
 	Frozen   []string                                 `json:"frozen"`
 	Services int                                      `json:"services"`
 	Peers    map[string]string                        `json:"peers"` // agent host -> kept-notice address (ip:port)
+	// Shares (budget_split volume | equal): every service's allowances for the period, from the central's share plan
+	Shares map[string]ShareAllow `json:"shares,omitempty"`
 }
+
+// ShareAllow is one service's allowances for a period (shares.go): its share of V*, what it lends, what it borrowed, what
+// its outliers may use beyond its own share, the ordinary sample's allowance and the miss cutoff (WireInf: every
+// non-error outlier is refused).
+type ShareAllow struct {
+	Base  float64 `json:"base"`
+	Lent  float64 `json:"lent"`
+	Alloc float64 `json:"alloc"`
+	Extra float64 `json:"extra"`
+	Ord   float64 `json:"ord"`
+	Cut   float64 `json:"cut"`
+}
+
+// ShareStats is an agent's counters of one service for a period under the per-service budget.
+type ShareStats struct {
+	Spent   float64   `json:"spent"`            // kept spans, records at their cost
+	Out     int       `json:"out"`              // outliers kept
+	Ord     int       `json:"ord"`              // ordinary spans kept
+	Dem     int       `json:"dem"`              // outliers detected
+	Err     int       `json:"err"`              // of them, errors
+	SeenOrd int       `json:"seen_ord"`         // ordinary spans seen
+	Misses  []float64 `json:"misses,omitempty"` // the non-error outliers' misses, largest first, at most MaxReportedMisses
+	MissN   int       `json:"miss_n"`           // how many misses there were
+	Rec     float64   `json:"rec"`              // the records' cost
+	RecN    int       `json:"rec_n"`            // records
+}
+
+// MaxReportedMisses bounds the misses an agent reports per service and period (a service decides at most a few thousand
+// spans per 5-s period in the deployment); the cutoff needs only the largest ones.
+const MaxReportedMisses = 4096
 
 // WireInf is +Inf on the JSON config channel: encoding/json rejects infinities, and the
 // threshold ablation's N_need is +Inf (unbounded, or n_need: .inf), so the central sends
@@ -46,26 +78,29 @@ func WireFloat(x float64) float64 {
 
 // AgentStats is what an agent reports for one finished period.
 type AgentStats struct {
-	Host         string             `json:"host"`
-	Period       int64              `json:"period"`
-	Requests     int                `json:"requests"`      // root spans seen
-	SpansSvc     map[string]float64 `json:"spans_svc"`     // spans decided per service
-	Ndet         map[string]int     `json:"ndet"`          // outliers detected per service
-	SpansHost    int                `json:"spans_host"`    // spans decided on this host
-	KeptTotal    int                `json:"kept_total"`
-	KeptOutlier  int                `json:"kept_outlier"`
-	KeptByReason map[string]int     `json:"kept_by_reason"`
-	Notices      int                `json:"notices"`       // kept-notices sent
-	RootsHeld    int                `json:"roots_held"`    // roots that waited for a notice
-	RootsPinned  int                `json:"roots_pinned"`  // roots kept because a notice arrived
-	ClientSpans  int                `json:"client_spans"`
-	RefusedPool  int                `json:"refused_pool"`   // keeps the host pool refused (demand the refill should see)
-	RefusedBudget int               `json:"refused_budget"` // keeps the request budget refused
-	NoticeAddr   string             `json:"notice_addr"`    // this agent's kept-notice address (ip:port) for unicast notices
-	RequestsSeen int                `json:"requests_seen"`  // requests first seen this period
-	BudgetPropagated int            `json:"budget_propagated"` // of those, requests whose budget came from the SDK's baggage
-	SDKPolls     int                `json:"sdk_polls"`      // SDK polls of /slobudget/sdk answered
-	Version      int                `json:"version"`       // config version in force
+	Host             string                `json:"host"`
+	Period           int64                 `json:"period"`
+	Requests         int                   `json:"requests"`   // root spans seen
+	SpansSvc         map[string]float64    `json:"spans_svc"`  // spans decided per service
+	Ndet             map[string]int        `json:"ndet"`       // outliers detected per service
+	SpansHost        int                   `json:"spans_host"` // spans decided on this host
+	KeptTotal        int                   `json:"kept_total"`
+	KeptOutlier      int                   `json:"kept_outlier"`
+	KeptByReason     map[string]int        `json:"kept_by_reason"`
+	Notices          int                   `json:"notices"`      // kept-notices sent
+	RootsHeld        int                   `json:"roots_held"`   // roots that waited for a notice
+	RootsPinned      int                   `json:"roots_pinned"` // roots kept because a notice arrived
+	ClientSpans      int                   `json:"client_spans"`
+	RefusedPool      int                   `json:"refused_pool"`      // keeps the host pool refused (demand the refill should see)
+	RefusedBudget    int                   `json:"refused_budget"`    // keeps the request budget refused
+	NoticeAddr       string                `json:"notice_addr"`       // this agent's kept-notice address (ip:port) for unicast notices
+	RequestsSeen     int                   `json:"requests_seen"`     // requests first seen this period
+	BudgetPropagated int                   `json:"budget_propagated"` // of those, requests whose budget came from the SDK's baggage
+	SDKPolls         int                   `json:"sdk_polls"`         // SDK polls of /slobudget/sdk answered
+	Shares           map[string]ShareStats `json:"shares,omitempty"`  // per-service budget: the counters of the services decided here
+	Records          int                   `json:"records"`           // records exported this period (their own line)
+	RecordCost       float64               `json:"record_cost"`       // ... and their cost in span units
+	Version          int                   `json:"version"`           // config version in force
 }
 
 // IssueBudget is on_root_start without the request counter: the integer
@@ -151,6 +186,35 @@ func (s *Sampler) ApplyCentral(u *CentralUpdate, host string) {
 	for _, svc := range u.Frozen {
 		s.frozen[svc] = true
 	}
+	if u.Shares != nil {
+		s.ApplyShares(u.Shares)
+	}
+}
+
+// ApplyShares installs the central's allowances (per-service budget); the period's counters stay.
+func (s *Sampler) ApplyShares(shares map[string]ShareAllow) {
+	if !s.sh.on {
+		s.InitShares(nil)
+		if !s.sh.on { // budget_split pool here: the central's allowances are not this agent's (a config mismatch)
+			return
+		}
+	}
+	sh := &s.sh
+	for svc, a := range shares {
+		cut := a.Cut
+		if cut >= WireInf {
+			cut = math.Inf(1)
+		}
+		sh.base[svc], sh.lent[svc], sh.alloc[svc], sh.extra[svc], sh.ord[svc], sh.cut[svc] = a.Base, a.Lent, a.Alloc, a.Extra, a.Ord, cut
+	}
+}
+
+// EnableShares turns the per-service budget on with no allowances yet: an agent before its first central update, where
+// every span is refused for the share until the allowances arrive.
+func (s *Sampler) EnableShares() {
+	if s.Cfg.BudgetSplit != "pool" && !s.sh.on {
+		s.InitShares(nil)
+	}
 }
 
 // Snapshot returns this period's counters for the stats report.
@@ -166,7 +230,56 @@ func (s *Sampler) Snapshot(host string, period int64) AgentStats {
 	for k, v := range s.keptByReason {
 		st.KeptByReason[k] = v
 	}
+	if s.sh.on {
+		st.Shares = s.shareStats()
+	}
+	st.Records, st.RecordCost = s.sh.recN, s.sh.recCost
 	return st
+}
+
+// shareStats is the period's share counters per service, for the stats report.
+func (s *Sampler) shareStats() map[string]ShareStats {
+	sh := &s.sh
+	out := map[string]ShareStats{}
+	upd := func(svc string, f func(x *ShareStats)) {
+		x := out[svc]
+		f(&x)
+		out[svc] = x
+	}
+	for svc, v := range sh.spent {
+		upd(svc, func(x *ShareStats) { x.Spent = v })
+	}
+	for svc, v := range sh.spentOut {
+		upd(svc, func(x *ShareStats) { x.Out = v })
+	}
+	for svc, v := range sh.spentOrd {
+		upd(svc, func(x *ShareStats) { x.Ord = v })
+	}
+	for svc, v := range sh.dem {
+		upd(svc, func(x *ShareStats) { x.Dem = v })
+	}
+	for svc, v := range sh.errs {
+		upd(svc, func(x *ShareStats) { x.Err = v })
+	}
+	for svc, v := range sh.seenOrd {
+		upd(svc, func(x *ShareStats) { x.SeenOrd = v })
+	}
+	for svc, v := range sh.rec {
+		upd(svc, func(x *ShareStats) { x.Rec = v })
+	}
+	for svc, v := range sh.recBySvc {
+		upd(svc, func(x *ShareStats) { x.RecN = v })
+	}
+	for svc, m := range sh.miss {
+		ms := append([]float64(nil), m...)
+		sort.Sort(sort.Reverse(sort.Float64Slice(ms)))
+		n := len(ms)
+		if n > MaxReportedMisses {
+			ms = ms[:MaxReportedMisses]
+		}
+		upd(svc, func(x *ShareStats) { x.Misses, x.MissN = ms, n })
+	}
+	return out
 }
 
 // ResetPeriod starts a new period on an agent: counters to zero, pools refilled, the kept
@@ -177,6 +290,9 @@ func (s *Sampler) ResetPeriod() {
 	s.Cal.DiscardPeriod()
 	s.resetCounters()
 	s.setPools()
+	if s.sh.on { // an agent's share counters; its allowances come from the central
+		s.shReset()
+	}
 }
 
 // LoadCounters sums the agents' reports into the central's period counters
@@ -184,13 +300,20 @@ func (s *Sampler) ResetPeriod() {
 // the first time get their observed share directly.
 func (s *Sampler) LoadCounters(reports []AgentStats) {
 	s.resetCounters()
+	sort.SliceStable(reports, func(i, j int) bool { return reports[i].Host < reports[j].Host }) // the float sums in one order, whatever the arrival
 	total := 0
 	newHost := false
 	for _, r := range reports {
 		total += r.SpansHost
 	}
+	if s.sh.on {
+		s.shReset()
+		s.loadShares(reports)
+	}
 	for _, r := range reports {
 		s.requests += r.Requests
+		s.sh.recN += r.Records
+		s.sh.recCost += r.RecordCost
 		s.keptTotal += r.KeptTotal
 		s.keptOutlier += r.KeptOutlier
 		for k, v := range r.KeptByReason {
@@ -232,6 +355,40 @@ func (s *Sampler) LoadCounters(reports []AgentStats) {
 	}
 }
 
+// loadShares sums the agents' share counters into the central's, hosts and services in sorted order so that the float
+// sums do not depend on the order the reports arrived in.
+func (s *Sampler) loadShares(reports []AgentStats) {
+	sh := &s.sh
+	idx := make([]int, len(reports))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(i, j int) bool { return reports[idx[i]].Host < reports[idx[j]].Host })
+	for _, i := range idx {
+		r := reports[i]
+		svcs := make([]string, 0, len(r.Shares))
+		for svc := range r.Shares {
+			svcs = append(svcs, svc)
+		}
+		sort.Strings(svcs)
+		for _, svc := range svcs {
+			x := r.Shares[svc]
+			sh.spent[svc] += x.Spent
+			sh.spentOut[svc] += x.Out
+			sh.spentOrd[svc] += x.Ord
+			sh.dem[svc] += x.Dem
+			sh.errs[svc] += x.Err
+			sh.seenOrd[svc] += x.SeenOrd
+			if len(x.Misses) > 0 {
+				sh.miss[svc] = append(sh.miss[svc], x.Misses...)
+			}
+			sh.missN[svc] += x.MissN
+			sh.rec[svc] += x.Rec
+			sh.recBySvc[svc] += x.RecN
+		}
+	}
+}
+
 // SetVolumeTarget updates V* (and the relative N_need) on the central when the
 // observed load changes.
 func (s *Sampler) SetVolumeTarget(vStar float64, nServices int) {
@@ -254,6 +411,13 @@ func (s *Sampler) Export(version int, period int64, cap float64) *CentralUpdate 
 	u := &CentralUpdate{Version: version, Period: period, B: s.B, NNeed: WireFloat(s.NNeed), VStar: s.VStar, Cap: cap,
 		Table: map[string]map[string]map[string]float64{}, BTable: map[string]map[string]map[string]float64{},
 		PlanP: map[string]float64{}, PoolFull: map[string]float64{}, Frozen: s.Frozen(), Services: s.nExp.len()}
+	if s.sh.on {
+		u.Shares = map[string]ShareAllow{}
+		sh := &s.sh
+		for svc, b := range sh.base {
+			u.Shares[svc] = ShareAllow{Base: b, Lent: sh.lent[svc], Alloc: sh.alloc[svc], Extra: sh.extra[svc], Ord: sh.ord[svc], Cut: WireFloat(sh.cut[svc])}
+		}
+	}
 	put := func(m map[string]map[string]map[string]float64, k TableKey, v float64) {
 		byCls := m[k.Route]
 		if byCls == nil {
@@ -291,6 +455,9 @@ func (s *Sampler) Export(version int, period int64, cap float64) *CentralUpdate 
 	}
 	return u
 }
+
+// RecExp is the records' expected cost per period (what comes off V* before the split under record_charge common).
+func (s *Sampler) RecExp() float64 { return s.recExp }
 
 // KeptTotal / KeptOutlier of the current period (diagnostics).
 func (s *Sampler) KeptTotal() int   { return s.keptTotal }

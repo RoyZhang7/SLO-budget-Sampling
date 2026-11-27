@@ -37,6 +37,7 @@ func createDefaultConfig() component.Config {
 		DefaultRoute: "compose_post",
 		DefaultClass: "",
 		RootHold:     2 * time.Second,
+		RecordHold:   2 * time.Second,
 		NoticeListen: ":7777",
 		NoticePort:   7777,
 		ClientSpans:  "plan",

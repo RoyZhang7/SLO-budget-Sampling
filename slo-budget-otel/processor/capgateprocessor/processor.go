@@ -19,21 +19,31 @@ import (
 // AttrAdmitNs is the int attribute every admitted span carries: unix ns of admission.
 const AttrAdmitNs = "slobudget.admit_ns"
 
+// A record of the SLO-budget agent (slobudget.reason ckpt_record) costs record_cost span units, not one.
+const (
+	attrReason   = "slobudget.reason"
+	recordReason = "ckpt_record"
+)
+
 var inf = math.Inf(1)
 
 // record is one period's accounting.
 type record struct {
-	Period        int64   `json:"period"`
-	Received      int     `json:"received"`
-	Admitted      int     `json:"admitted"`
-	CapDropped    int     `json:"cap_dropped"`
-	BytesAdmitted int     `json:"bytes_admitted"`
-	Server        int     `json:"admitted_server"`
-	Client        int     `json:"admitted_client"`
-	Other         int     `json:"admitted_other"`
-	Late          int     `json:"late"` // spans timestamped in an already closed period (counted here)
-	Cap           float64 `json:"cap"`
-	Partial       bool    `json:"partial,omitempty"` // closed at shutdown before its end
+	Period         int64   `json:"period"`
+	Received       int     `json:"received"`
+	Admitted       int     `json:"admitted"`
+	CapDropped     int     `json:"cap_dropped"`
+	BytesAdmitted  int     `json:"bytes_admitted"`
+	Server         int     `json:"admitted_server"`
+	Client         int     `json:"admitted_client"`
+	Other          int     `json:"admitted_other"`
+	Late           int     `json:"late"`           // spans timestamped in an already closed period (counted here)
+	Units          float64 `json:"admitted_units"` // span units admitted: spans plus records at record_cost
+	Records        int     `json:"records"`        // records admitted (their own line; not in Admitted)
+	RecordUnits    float64 `json:"record_units"`
+	RecordsDropped int     `json:"records_cap_dropped"` // of CapDropped, records
+	Cap            float64 `json:"cap"`
+	Partial        bool    `json:"partial,omitempty"` // closed at shutdown before its end
 }
 
 type gate struct {
@@ -149,7 +159,9 @@ func (g *gate) emitLocked(r *record) {
 		g.log.Info("capgate period", zap.Int64("period", r.Period), zap.Int("received", r.Received), zap.Int("admitted", r.Admitted),
 			zap.Int("cap_dropped", r.CapDropped), zap.Int("bytes_admitted", r.BytesAdmitted),
 			zap.Any("admitted_by_kind", map[string]int{"server": r.Server, "client": r.Client, "other": r.Other}),
-			zap.Int("late", r.Late), zap.Float64("cap", r.Cap), zap.Bool("partial", r.Partial))
+			zap.Int("late", r.Late), zap.Float64("cap", r.Cap), zap.Bool("partial", r.Partial),
+			zap.Float64("admitted_units", r.Units), zap.Int("records", r.Records), zap.Float64("record_units", r.RecordUnits),
+			zap.Int("records_cap_dropped", r.RecordsDropped))
 	}
 	if g.statsF != nil {
 		if b, err := json.Marshal(r); err == nil {
@@ -195,9 +207,23 @@ func (g *gate) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 				if lateBatch {
 					r.Late++
 				}
-				if float64(r.Admitted)+1 > g.cap+1e-9 {
+				cost, isRec := 1.0, false
+				if v, ok := span.Attributes().Get(attrReason); ok && v.AsString() == recordReason {
+					cost, isRec = g.cfg.RecordCost, true
+				}
+				if r.Units+cost > g.cap+1e-9 {
 					r.CapDropped++
+					if isRec {
+						r.RecordsDropped++
+					}
 					return true
+				}
+				r.Units += cost
+				if isRec {
+					r.Records++
+					r.RecordUnits += cost
+					span.Attributes().PutInt(AttrAdmitNs, stamp)
+					return false
 				}
 				r.Admitted++
 				switch span.Kind() {

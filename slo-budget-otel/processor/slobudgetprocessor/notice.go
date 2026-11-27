@@ -25,6 +25,7 @@ const (
 	noticeLen      = 17
 	forceNoticeLen = 25
 	forceType      = 2
+	keptType       = 3 // records: a span of the trace was kept somewhere (17 bytes, broadcast); it pins no root
 )
 
 type noticer struct {
@@ -48,11 +49,14 @@ type noticer struct {
 	// force-notices (keep_parent ablation)
 	onForce              func(tid [16]byte, sid [8]byte)
 	forceSent, forceRecv int
+	// kept-notices for records (type 3)
+	onKept             func(tid [16]byte)
+	keptSent, keptRecv int
 }
 
 func newNoticer(log *zap.Logger, listen string, peers []string, port int, onFlag func([16]byte),
-	onForce func([16]byte, [8]byte)) (*noticer, error) {
-	n := &noticer{log: log, peers: peers, port: port, flagged: map[[16]byte]time.Time{}, onFlag: onFlag, onForce: onForce}
+	onForce func([16]byte, [8]byte), onKept func([16]byte)) (*noticer, error) {
+	n := &noticer{log: log, peers: peers, port: port, flagged: map[[16]byte]time.Time{}, onFlag: onFlag, onForce: onForce, onKept: onKept}
 	if listen != "" {
 		addr, err := net.ResolveUDPAddr("udp", listen)
 		if err != nil {
@@ -92,6 +96,17 @@ func (n *noticer) start(ctx context.Context) {
 				n.mu.Unlock()
 				if n.onForce != nil {
 					n.onForce(tid, sid)
+				}
+				continue
+			}
+			if k == noticeLen && buf[16] == keptType { // records: a span of the trace was kept; the root stays as it is
+				var tid [16]byte
+				copy(tid[:], buf[:16])
+				n.mu.Lock()
+				n.keptRecv++
+				n.mu.Unlock()
+				if n.onKept != nil {
+					n.onKept(tid)
 				}
 				continue
 			}
@@ -162,6 +177,29 @@ func (n *noticer) send(tid [16]byte, rootHost string) {
 			n.mu.Unlock()
 		}
 	}
+}
+
+// sendKept broadcasts the records' kept-notice for trace tid to every peer.
+func (n *noticer) sendKept(tid [16]byte) {
+	if n.conn == nil {
+		return
+	}
+	var msg [noticeLen]byte
+	copy(msg[:16], tid[:])
+	msg[16] = keptType
+	for _, a := range n.targets("") {
+		if _, err := n.conn.WriteToUDP(msg[:], a); err == nil {
+			n.mu.Lock()
+			n.keptSent++
+			n.mu.Unlock()
+		}
+	}
+}
+
+func (n *noticer) keptCounts() (sent, recv int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.keptSent, n.keptRecv
 }
 
 // sendForce broadcasts a force-notice for span sid of trace tid to every peer.

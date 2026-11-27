@@ -112,10 +112,16 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
     # kept set ----------------------------------------------------------------------------
     kept_mask = np.zeros(n, dtype=bool)
     ok = kidx >= 0
+    # a record (slobudget.reason ckpt_record: the ids, times and path bridge of an interior checkpoint of a request with a
+    # kept span) is bridge data, not a kept span: counted on its own line, out of the kept set
+    is_record = np.fromiter((r == "ckpt_record" for r in kept.reason), dtype=bool, count=len(kept.reason))
+    out["export_records"] = int(is_record.sum())
+    out["export_records_matched"] = int((is_record & ok).sum())
+    ok &= ~is_record
     kept_mask[kidx[ok]] = True
-    out["export_spans"] = int(len(kidx))
+    out["export_spans"] = int(len(kidx)) - out["export_records"]
     out["export_traces"] = int(kept.traces)
-    out["export_unmatched"] = int((~ok).sum())
+    out["export_unmatched"] = int((~ok & ~is_record).sum())
     out["export_duplicates"] = int(kept.duplicates)
     out["export_synthetic_skipped"] = int(kept.synthetic_skipped)
     out["shadow_spans"] = int(n)
@@ -162,10 +168,11 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
     warm = k >= 1
     fault = meta.get("fault")
     burst = meta.get("burst")
+    bursts = meta.get("bursts") or ([burst] if burst else [])   # bursty3: the window spans every burst
     if fault:
         w0, w1 = float(fault["start"]), float(fault["end"])
-    elif burst:
-        w0, w1 = float(burst["start"]), float(burst["end"])
+    elif bursts:
+        w0, w1 = min(float(b["start"]) for b in bursts), max(float(b["end"]) for b in bursts)
     else:
         w0, w1 = -math.inf, math.inf
     window = pop & (end_s >= w0) & (end_s <= w1)
@@ -194,7 +201,10 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
     # volume and spend (cap gate) ---------------------------------------------------------------
     gw = [g for g in gate if int(g["period"]) * P >= t0 + P - 1e-6 and (int(g["period"]) + 1) * P <= t1 + 1e-6]
     if gw:
-        adm = np.array([float(g.get("admitted", 0)) for g in gw])
+        # span units admitted: spans plus records at record_cost (a gate before records has no admitted_units)
+        adm = np.array([float(g.get("admitted_units", g.get("admitted", 0))) for g in gw])
+        recs = np.array([float(g.get("records", 0)) for g in gw])
+        recu = np.array([float(g.get("record_units", 0)) for g in gw])
         rec = np.array([float(g.get("received", 0)) for g in gw])
         cd = {int(g["period"]): int(g.get("cap_dropped", 0)) for g in gw}
         bts = [float(g["bytes_admitted"]) for g in gw if g.get("bytes_admitted") is not None]
@@ -205,6 +215,7 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
         pa = pa[(pa >= lo) & (pa <= hi)]
         adm = np.bincount(pa - lo, minlength=max(0, hi - lo + 1)).astype(float) if hi >= lo else np.zeros(0)
         rec = adm.copy()
+        recs, recu = np.zeros_like(adm), np.zeros_like(adm)
         cd, bts = {}, []
         out["volume_source"] = "export"
     pre = rec.copy()
@@ -219,6 +230,8 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
             pre = np.array([max(float(g.get("received", 0)), float(hist_by.get(int(g["period"]), {}).get("received", 0))) for g in gw])
     out["gate_periods"] = int(len(adm))
     out["kept_per_period"] = float(adm.mean()) if len(adm) else math.nan
+    out["records_per_period"] = float(recs.mean()) if len(recs) else math.nan          # records: their own line
+    out["record_units_per_period"] = float(recu.mean()) if len(recu) else math.nan
     out["vol_ratio"] = _safe_div(adm.mean(), v_star) if len(adm) else math.nan
     out["min_vol_ratio"] = _safe_div(adm.min(), v_star) if len(adm) else math.nan
     out["max_vol_ratio"] = _safe_div(adm.max(), v_star) if len(adm) else math.nan

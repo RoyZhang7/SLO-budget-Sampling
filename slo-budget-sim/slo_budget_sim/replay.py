@@ -74,7 +74,7 @@ class RunResult:
     def full_mask(self) -> np.ndarray:
         """Spans kept in full (root records excluded)."""
         m = np.zeros(self.n_spans, dtype=bool)
-        full = np.fromiter((r != "root_record" for r in self.kept_reason), dtype=bool, count=len(self.kept_reason))
+        full = np.fromiter((r not in ("root_record", "ckpt_record") for r in self.kept_reason), dtype=bool, count=len(self.kept_reason))
         m[self.kept_idx[full]] = True
         return m
 
@@ -93,6 +93,7 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
     spans = corpus.spans
     period_len, t0 = corpus.period, corpus.t0
     record_cost = float(getattr(sampler, "record_cost", 0.1))
+    ckpt_cost = float(getattr(sampler, "ckpt_record_cost", 0.0))     # a checkpoint record (records interior_kept)
 
     events = []
     for s in spans:
@@ -120,7 +121,8 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
 
     def record(idx: int, p: float, reason: str, per: int, when: float, cost: float) -> None:
         nonlocal cost_in_period
-        kept_flag[idx] = 1
+        if reason != "ckpt_record":          # a record is bridge data, not a kept span
+            kept_flag[idx] = 1
         kept_idx.append(idx)
         kept_p.append(p)
         kept_reason.append(reason)
@@ -133,7 +135,7 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
         st.bytes_post += spans[idx].nbytes * cost
 
     def admit(idx: int, p: float, reason: str, per: int, when: float) -> None:
-        cost = record_cost if reason == "root_record" else 1.0
+        cost = record_cost if reason == "root_record" else (ckpt_cost if reason == "ckpt_record" else 1.0)
         st.kept_pre += 1
         st.cost_pre += cost
         if cost_in_period + cost > cap + 1e-9:          # the collector admits at most `cap` span units per period
@@ -141,7 +143,8 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
             drop_reason[idx] = "cap:" + reason       # what the span would have been kept for
         else:
             record(idx, p, reason, per, when, cost)
-            drop_reason[idx] = ""
+            if reason != "ckpt_record":          # the full span of a record stays dropped
+                drop_reason[idx] = ""
 
     def finalize(per: int) -> None:
         nonlocal st, cost_in_period
