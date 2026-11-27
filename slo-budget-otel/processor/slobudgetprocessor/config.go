@@ -82,6 +82,9 @@ type Config struct {
 	// times and path bridge only, charged ckpt_record_cost span units to its service.  0: a record only when the trace is
 	// already known kept when the span is decided.
 	RecordHold time.Duration `mapstructure:"record_hold"`
+	// Services is how many services share standalone_v_star equally before the central's first update (budget_split
+	// volume | equal): a service seen before any allowance arrived gets standalone_v_star / services for the period.
+	Services int `mapstructure:"services"`
 }
 
 func (c *Config) Validate() error {
@@ -100,6 +103,9 @@ func (c *Config) Validate() error {
 	}
 	if c.RecordHold < 0 {
 		return errors.New("record_hold must be >= 0")
+	}
+	if c.Services < 1 {
+		return errors.New("services must be >= 1")
 	}
 	switch c.ClientSpans {
 	case "plan", "drop", "decide":

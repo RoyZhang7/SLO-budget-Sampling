@@ -30,6 +30,7 @@ SLO_MS = 23.4
 SERVICE_PORT = 12345              # the services' gRPC port
 ARRIVAL_SLOTS = 1 << 20           # 16 MiB a node; how many are needed: README, arrival stamp
 SLOBUDGET_ARMS = ("chosen", "threshold", "keep-parent")
+RECORD_COST = float(os.environ.get("RECORD_COST", "0.304"))   # the change set's record charge, span units (see sampler_overrides)
 ARMS = SLOBUDGET_ARMS + ("head", "tail", "reservoir", "canopy")
 
 
@@ -93,6 +94,10 @@ def sampler_overrides(arm: str) -> str:
             lines += ["table_smooth: 1"]
         if arm != "threshold":
             lines += ["budget_split: volume", "borrow: across+overdraft", "borrow_periods: 2", "borrow_floor_frac: 0.1", "record_charge: common"]
+        # the record's charge in span units: its wire bytes over the mean kept span's (RECORD_COST; the default is the measurement of
+        # 2026-11-27: 174 B per record in the agent's batches (TestRecordBatchesShareTheResource) over 574 B per kept span at the gate
+        # in validation run 1 = 0.304)
+        lines += [f"ckpt_record_cost: {RECORD_COST:g}"]
     return "".join(ln + "\n" for ln in lines)
 
 
@@ -122,10 +127,14 @@ def agent_config(arm: str, frac: float, v_star: float, seed: int, port: int, sha
             sb += "  period_detail_log: true\n"
         if arm == "keep-parent":
             sb += "  keep_parent_anchor: true\n"
+            if os.environ.get("KEEP_PARENT_GRACE"):     # the fixed arm (99dbf4a): a late force within the window still exports the span
+                sb += f"  keep_parent_grace: {os.environ['KEEP_PARENT_GRACE']}\n"
         if arrival:
             sb += f"  arrival_table: {arrival}\n"
         if os.environ.get("CHANGE_SET") == "1":   # records: the hold for the trace's kept-notice
             sb += f"  record_hold: {os.environ.get('RECORD_HOLD', '2s')}\n"
+        if os.environ.get("EQUAL_SHARES") == "1":  # fix 2a (an image after 67e5767): the equal shares before the first update
+            sb += f"  standalone_v_star: {v_star:g}\n  services: 12\n"
         sb += "  sampler:\n" + block(sampler_overrides(arm), 4)
         procs += sb
         pipe.append("slobudget")
@@ -271,7 +280,7 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
   phase: 400ms
   v_star: {v_star:g}
   cap_factor: 1.25
-{'  record_cost: ' + repr(81 / 564) + chr(10) if os.environ.get('CHANGE_SET') == '1' else ''}"""
+{'  record_cost: ' + format(RECORD_COST, 'g') + chr(10) if os.environ.get('CHANGE_SET') == '1' else ''}"""
         pipe.append("capgate")
     procs += """batch:
   send_batch_size: 512

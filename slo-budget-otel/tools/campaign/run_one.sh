@@ -309,6 +309,7 @@ for item in "$PLACEMENT".split():
 meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scenario": "$SCENARIO", "volume_frac": $VOL, "v_star": round($VOL * 11500),
         "cap": 1.25 * round($VOL * 11500), "seed": $SEED, "slo_ms": {"compose_post": 23.4}, "period_s": 5, "margin": 0.1,
         "t0": $T0, "t1": $T1, "delta_s": $DELTA, "fault": fault, "burst": burst, "bursts": bursts, "placement": placement,
+        "threshold_classes": "pooled over classes (route|any): the central reads no class attribute",
         "placement_nodes": {k: sorted(v) for k, v in placement_nodes.items()},
         "arm_params": {"head_r": $VOL, "tail_p": $VOL, "tail_decision_wait_s": float("$TAIL_WAIT".rstrip("s")),
                        "reservoir_shares": json.loads('$RESERVOIR_SHARES')},

@@ -133,7 +133,12 @@ type agent struct {
 
 	// records: dropped interior server spans held for a kept-notice of their trace, the traces known kept (a keep here or
 	// a type-3 notice), the traces this agent has broadcast a kept-notice for, and how many spans are held
-	recHold     map[pcommon.TraceID][]*heldRecord
+	recHold map[pcommon.TraceID][]*heldRecord
+	// the records' outgoing batch: one ResourceSpans per service (the resource is the service name alone), flushed into a.out
+	// once a second and at the period's end, so that a record does not travel with a resource of its own
+	recOut      ptrace.Traces
+	recIdx      map[string]int
+	recCount    int
 	keptAny     map[pcommon.TraceID]time.Time
 	sentKept    map[pcommon.TraceID]time.Time
 	heldRecords int
@@ -195,6 +200,7 @@ func newAgent(set processor.Settings, cfg *Config, next consumer.Traces) (*agent
 	}
 	a.s = s
 	a.recHold, a.keptAny, a.sentKept = map[pcommon.TraceID][]*heldRecord{}, map[pcommon.TraceID]time.Time{}, map[pcommon.TraceID]time.Time{}
+	a.recOut, a.recIdx = ptrace.NewTraces(), map[string]int{}
 	s.EnableShares()            // budget_split volume | equal: the allowances come with the central's first update
 	if cfg.ArrivalTable != "" { // opened in Start
 		a.arr = arrivalstamp.New(cfg.ArrivalTable, set.Logger)
@@ -346,6 +352,9 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 		sp.Duration = 0
 	}
 	req := a.request(span.TraceID(), route, cls, now)
+	// a service the central has published no allowance for yet (its first period, before the central has seen it): an
+	// equal share of the configured V* until an update covers it
+	a.s.SeedEqualShare(svc, a.cfg.Services)
 	if a.cfg.BudgetSource != "self" {
 		// issued at the root by the SDK and carried in the trace's baggage: replaces the
 		// agent's own issue once per request (the per-host budgets start from Budget0)
@@ -383,7 +392,12 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 			// an ordinary span of the caller: plan coin only, never an outlier (a span
 			// forced by keep_parent is kept at p = 1 before the plan coin)
 			forced := a.cfg.Sampler.KeepParent && a.s.IsForced(sp.SpanID)
-			d := a.planOnly(&sp, req)
+			var d slobudget.Decision
+			if a.s.ShareOn() { // outside the shares: the caller's plan rate on the request's coin (the reference budgets server spans)
+				d = a.s.ClientPlan(&sp, &req.st)
+			} else {
+				d = a.planOnly(&sp, req)
+			}
 			a.afterDecision(span, &sp, d, forced, now)
 			a.countRefusal(d)
 			a.noteChild(req, parent, d.Keep)
@@ -809,6 +823,9 @@ func (a *agent) flushLoop(ctx context.Context) {
 			if a.arr != nil && n%40 == 0 { // every second
 				a.arr.Tick()
 			}
+			if n%40 == 0 { // every second: the records' batch leaves
+				a.flushRecords()
+			}
 			if n%4 != 0 {
 				out := a.out
 				a.out = ptrace.NewTraces()
@@ -930,6 +947,7 @@ func (a *agent) periodLoop(ctx context.Context) {
 		case <-time.After(time.Until(next)):
 		}
 		a.mu.Lock()
+		a.flushRecords() // the period's records leave with it
 		st := a.s.Snapshot(a.host, a.period)
 		st.Notices, st.RootsHeld, st.RootsPinned, st.ClientSpans = a.stats.notices, a.stats.rootsHeld, a.stats.rootsPinned, a.stats.clientSpans
 		st.RefusedPool, st.RefusedBudget = a.stats.refusedPool, a.stats.refusedBudget
@@ -996,9 +1014,11 @@ func (a *agent) periodLoop(ctx context.Context) {
 		}
 		if a.cfg.PeriodDetailLog {
 			for _, d := range detail {
+				x := st.Shares[d.Service]
 				a.log.Info("slobudget service", zap.Int64("period", st.Period), zap.String("service", d.Service), zap.String("b_ms", bString(d.B)),
 					zap.Float64("n_need", nNeed), zap.Int("n_seen", d.NSeen), zap.Int("dropped_n_need", d.CoinDropped), zap.Bool("frozen", d.Frozen),
-					zap.Int("spans_seen", d.SpansSeen))
+					zap.Int("spans_seen", d.SpansSeen), zap.Float64("share_spent", x.Spent), zap.Int("share_out", x.Out), zap.Int("share_ord", x.Ord),
+					zap.Int("share_dem", x.Dem), zap.Int("share_refused", x.RefusedShare), zap.Int("cutoff_refused", x.RefusedCutoff))
 			}
 			a.log.Info("slobudget pool", zap.Int64("period", st.Period), zap.String("host", a.host), zap.Float64("pool_full", poolFull),
 				zap.Float64("pool_left", poolLeft))
@@ -1285,31 +1305,56 @@ func (a *agent) releaseRecords(tid pcommon.TraceID) {
 	}
 }
 
-// emitRecord reduces a held copy to a record, sizes it and adds it to the outgoing batch.
+// emitRecord reduces a held copy to a record and moves it into the records' batch under its service's resource.
 func (a *agent) emitRecord(h *heldRecord, late bool) {
-	span := h.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
+	src := h.td.ResourceSpans().At(0)
+	name := ""
+	if v, ok := src.Resource().Attributes().Get("service.name"); ok {
+		name = v.AsString()
+	}
+	span := src.ScopeSpans().At(0).Spans().At(0)
 	delete(a.lateBuf, spanIDToU64(span.SpanID())) // a record, so never also a late forced parent
 	a.makeRecord(span, h.svc, late)
+	i, ok := a.recIdx[name]
+	if !ok {
+		rs := a.recOut.ResourceSpans().AppendEmpty()
+		rs.Resource().Attributes().PutStr("service.name", name)
+		rs.ScopeSpans().AppendEmpty()
+		i = a.recOut.ResourceSpans().Len() - 1
+		a.recIdx[name] = i
+	}
+	span.CopyTo(a.recOut.ResourceSpans().At(i).ScopeSpans().At(0).Spans().AppendEmpty())
+	a.recCount++
+}
+
+// flushRecords sizes the records' batch (the wire bytes per record on the agent's own line) and hands it to the outgoing
+// batch.  Called with a.mu held.
+func (a *agent) flushRecords() {
+	if a.recCount == 0 {
+		return
+	}
 	var sizer ptrace.ProtoMarshaler
-	a.stats.recordBytes += sizer.TracesSize(h.td)
-	a.stats.recordsSized++
-	h.td.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
+	a.stats.recordBytes += sizer.TracesSize(a.recOut)
+	a.stats.recordsSized += a.recCount
+	a.recOut.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
+	a.recOut, a.recIdx, a.recCount = ptrace.NewTraces(), map[string]int{}, 0
 }
 
 // makeRecord turns a span into a record: ids, times, kind, name and status stay; of its attributes only the path bridge
-// (_br, _d) and the request's route and class; no events or links.  It is stamped as a record and charged to its service.
+// (_br, _d) and the record's mark (slobudget.reason ckpt_record); no events or links.  Validation run 1 of 2026-11-27
+// measured 450-475 bytes per late record with the route, class, sampling.p and a record flag and the service's full resource:
+// about 80 % of a span's wire size, so a record keeps the least that reconstruction (ids, _br, _d) and the evaluation (the
+// reason) need.  It is charged to its service.
 func (a *agent) makeRecord(span ptrace.Span, svc string, late bool) {
 	attrs := span.Attributes()
 	attrs.RemoveIf(func(k string, _ pcommon.Value) bool {
 		switch k {
-		case AttrBR, "_d", AttrRoot, AttrClass:
+		case AttrBR, "_d":
 			return false
 		}
 		return true
 	})
 	attrs.PutStr(AttrReason, RecordReason)
-	attrs.PutDouble(AttrSamplingP, 1.0)
-	attrs.PutBool(AttrRecord, true)
 	span.Events().RemoveIf(func(ptrace.SpanEvent) bool { return true })
 	span.Links().RemoveIf(func(ptrace.SpanLink) bool { return true })
 	a.s.ChargeRecord(svc, a.cfg.Sampler.CkptRecordCost)

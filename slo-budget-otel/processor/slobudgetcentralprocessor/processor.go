@@ -28,9 +28,12 @@ const (
 	attrSamplingP = "sampling.p"
 	attrOwnUS     = "slobudget.own_us"
 	attrArrival   = arrivalstamp.Attr
-	attrRoot      = "slo.r"
-	attrReason    = "slobudget.reason"
-	attrClass     = "slo.c"
+	// the route: the same attribute the SDK writes and the agent reads (slo.root; the class stays slo.c, never present in the
+	// deployment: the central pools the classes under route|any as the reference does, reading slo.class would calibrate per
+	// payload bucket and change decisions)
+	attrRoot   = "slo.root"
+	attrReason = "slobudget.reason"
+	attrClass  = "slo.c"
 )
 
 type central struct {
@@ -38,55 +41,55 @@ type central struct {
 	log  *zap.Logger
 	next consumer.Traces
 
-	mu        sync.Mutex
-	s         *slobudget.Sampler
-	graph     *graphLearner
-	reports   map[int64][]slobudget.AgentStats // period -> reports
-	update    *slobudget.CentralUpdate
-	version   int
-	period    int64
-	admitted  float64 // span units admitted this period (after the cap)
-	records   int     // records admitted this period (ckpt_record spans, at ckpt_record_cost units each)
-	recUnits  float64
-	recDrops  int
-	received  int     // spans received this period
-	capDrops  int
-	spansEwma float64 // spans per period, smoothed (for V* = frac x spans), over full periods only
-	fullPeriods int   // traffic periods that fed the estimate; the cap is armed after two
-	vStar     float64
-	cap       float64
-	hosts     map[string]bool
-	peers     map[string]string // agent host -> kept-notice address, from the stats
+	mu           sync.Mutex
+	s            *slobudget.Sampler
+	graph        *graphLearner
+	reports      map[int64][]slobudget.AgentStats // period -> reports
+	update       *slobudget.CentralUpdate
+	version      int
+	period       int64
+	admitted     float64 // span units admitted this period (after the cap)
+	records      int     // records admitted this period (ckpt_record spans, at ckpt_record_cost units each)
+	recUnits     float64
+	recDrops     int
+	received     int // spans received this period
+	capDrops     int
+	spansEwma    float64 // spans per period, smoothed (for V* = frac x spans), over full periods only
+	fullPeriods  int     // traffic periods that fed the estimate; the cap is armed after two
+	vStar        float64
+	cap          float64
+	hosts        map[string]bool
+	peers        map[string]string // agent host -> kept-notice address, from the stats
 	lastServices int
-	server    *http.Server
-	addr      string
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	history   []periodSummary
+	server       *http.Server
+	addr         string
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	history      []periodSummary
 }
 
 type periodSummary struct {
-	Period      int64              `json:"period"`
-	Received    int                `json:"received"`
-	Admitted    float64            `json:"admitted"`
-	CapDropped  int                `json:"cap_dropped"`
-	Requests    int                `json:"requests"`
-	Spans       int                `json:"spans"`
-	KeptTotal   int                `json:"kept_total"`
-	KeptOutlier int                `json:"kept_outlier"`
-	B           float64            `json:"b"`
-	NNeed       float64            `json:"n_need"`
-	VStar       float64            `json:"v_star"`
-	Frozen      []string           `json:"frozen"`
-	Reports     int                `json:"reports"`
-	Table       map[string]float64 `json:"table_ms"` // route-level T per service in ms
-	Demand      float64            `json:"demand"`   // admitted + pool refusals + cap drops (the refill's input when refill_input is demand)
-	RequestsSeen     int           `json:"requests_seen"`     // requests first seen by the agents
-	Records          int           `json:"records"`           // records admitted (their own line: not kept spans)
-	RecordUnits      float64       `json:"record_units"`      // ... and their cost in span units
-	RecordsDropped   int           `json:"records_cap_dropped"`
-	AgentRecords     int           `json:"agent_records"`     // records the agents exported, from their reports
-	BudgetPropagated int           `json:"budget_propagated"` // of those, with the SDK-issued budget
+	Period           int64              `json:"period"`
+	Received         int                `json:"received"`
+	Admitted         float64            `json:"admitted"`
+	CapDropped       int                `json:"cap_dropped"`
+	Requests         int                `json:"requests"`
+	Spans            int                `json:"spans"`
+	KeptTotal        int                `json:"kept_total"`
+	KeptOutlier      int                `json:"kept_outlier"`
+	B                float64            `json:"b"`
+	NNeed            float64            `json:"n_need"`
+	VStar            float64            `json:"v_star"`
+	Frozen           []string           `json:"frozen"`
+	Reports          int                `json:"reports"`
+	Table            map[string]float64 `json:"table_ms"`      // route-level T per service in ms
+	Demand           float64            `json:"demand"`        // admitted + pool refusals + cap drops (the refill's input when refill_input is demand)
+	RequestsSeen     int                `json:"requests_seen"` // requests first seen by the agents
+	Records          int                `json:"records"`       // records admitted (their own line: not kept spans)
+	RecordUnits      float64            `json:"record_units"`  // ... and their cost in span units
+	RecordsDropped   int                `json:"records_cap_dropped"`
+	AgentRecords     int                `json:"agent_records"`     // records the agents exported, from their reports
+	BudgetPropagated int                `json:"budget_propagated"` // of those, with the SDK-issued budget
 }
 
 func newCentral(set processor.Settings, cfg *Config, next consumer.Traces) (*central, error) {
@@ -121,7 +124,9 @@ func newCentral(set processor.Settings, cfg *Config, next consumer.Traces) (*cen
 	return c, nil
 }
 
-func (c *central) Capabilities() consumer.Capabilities { return consumer.Capabilities{MutatesData: true} }
+func (c *central) Capabilities() consumer.Capabilities {
+	return consumer.Capabilities{MutatesData: true}
+}
 
 func (c *central) Start(ctx context.Context, _ component.Host) error {
 	mux := http.NewServeMux()
@@ -354,9 +359,20 @@ func (c *central) closePeriod() {
 			zap.Int("spans", totalSpans), zap.Int("received", c.received), zap.Float64("admitted", c.admitted), zap.Int("cap_dropped", c.capDrops), zap.Float64("demand", demand),
 			zap.Float64("v_star", c.vStar), zap.Float64("B", c.s.B), zap.Float64("n_need", c.s.NNeed), zap.Strings("frozen", c.update.Frozen),
 			zap.Int("table", len(c.s.Cal.Table)))
+		if c.cfg.Sampler.BudgetSplit != "pool" { // the shares: one line per service, the period's account and the next allowances
+			for _, r := range c.s.ShareReports() {
+				c.log.Info("slobudget central share", zap.Int64("period", per), zap.String("service", r.Service), zap.Float64("base", r.Base),
+					zap.Float64("lent", r.Lent), zap.Float64("alloc", r.Alloc), zap.Float64("extra", r.Extra), zap.Float64("ord", r.Ord),
+					zap.Float64("spent", r.Spent), zap.Int("out", r.Out), zap.Int("ord_kept", r.OrdKept), zap.Int("dem", r.Dem), zap.Int("err", r.Err),
+					zap.Int("refused_share", r.RefusedShare), zap.Int("refused_cutoff", r.RefusedCutoff), zap.Float64("debt", r.Debt), zap.Float64("bank", r.Bank),
+					zap.Float64("next_base", r.NextBase), zap.Float64("next_lent", r.NextLent), zap.Float64("next_extra", r.NextExtra),
+					zap.Float64("next_ord", r.NextOrd), zap.Float64("next_cut", slobudget.WireFloat(r.NextCut)), zap.Float64("next_plan_p", r.NextPlanP))
+			}
+		}
 		if c.cfg.Sampler.Records != "none" { // the records' own line
 			c.log.Info("slobudget central records", zap.Int64("period", per), zap.Int("records", c.records), zap.Float64("record_units", c.recUnits),
-				zap.Int("records_cap_dropped", c.recDrops), zap.Int("agent_records", sum.AgentRecords), zap.Float64("records_off_v_star", c.s.RecExp()))
+				zap.Int("records_cap_dropped", c.recDrops), zap.Int("agent_records", sum.AgentRecords), zap.Float64("records_off_v_star", c.s.RecExp()),
+				zap.Float64("clients_off_v_star", c.s.CliExp()), zap.Float64("roots_off_v_star", c.s.RootExp()))
 		}
 	}
 	c.received, c.admitted, c.capDrops = 0, 0, 0

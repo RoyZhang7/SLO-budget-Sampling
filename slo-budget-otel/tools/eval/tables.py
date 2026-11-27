@@ -270,6 +270,7 @@ def main() -> int:
         print(json.dumps({"volume": a.volume, "competitors": comp, "ablations": abl, "fault": flt, "recon": rec, "common_truth": ws, "common_truth_volume": vol}, indent=1))
         return 0
     v = f"collection volume target {a.volume:.0%}"
+    print("Thresholds pooled over classes (route|any) in every run: the central reads no class attribute (2026-11-27).\n")
     print(markdown(comp, COLUMNS, f"Competitors, {v}"))
     print(markdown(abl, COLUMNS, f"Ablations, {v}"))
     print(markdown(flt, FAULT_COLUMNS, f"Fault window under each truth, {v}"))

@@ -151,3 +151,36 @@ func TestReportedMissesAreBounded(t *testing.T) {
 		t.Fatal("WireFloat")
 	}
 }
+
+// TestClientKeepsComeOffVStarBeforeTheSplit: the client spans kept on the callers' plan rates (an agent's ClientPlan) are outside
+// the shares, and their expected count per period is taken off V* before the split, like the roots'.
+func TestClientKeepsComeOffVStarBeforeTheSplit(t *testing.T) {
+	c := shareTestCorpus()
+	cfg := shareTestConfig()
+	cfg.CalibSource = "frozen"
+	s, err := NewSampler(cfg, c.Graph, c.RoutesSLO, c.Hosts, len(c.Services), 60, 3, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.InitShares(c.Services)
+	s.planP["a"] = 1.0
+	req := RequestState{TraceID: 77, Route: "r", Class: "r|any", Budget: 100, Budget0: 100, BudgetByHost: map[string]int{}}
+	kept := 0
+	for i := 0; i < 10; i++ {
+		d := s.ClientPlan(&Span{SpanID: uint64(100 + i), TraceID: 77, Service: "a", Host: "h1"}, &req)
+		if d.Keep {
+			kept++
+		}
+	}
+	if kept != 10 || s.sh.spent["a"] != 0 || s.sh.seenOrd["a"] != 0 || s.spansSvcGet("a") != 0 {
+		t.Fatalf("client keeps %d; the share saw spent %v seen %d volume %v (want nothing)", kept, s.sh.spent["a"], s.sh.seenOrd["a"], s.spansSvcGet("a"))
+	}
+	s.OnPeriodEnd(0, 10)
+	sum := 0.0
+	for _, b := range s.sh.base {
+		sum += b
+	}
+	if s.CliExp() != 10 || math.Abs(sum-(60-10)) > 1e-9 {
+		t.Fatalf("client EWMA %v, shares sum %v (want 10 and 50)", s.CliExp(), sum)
+	}
+}

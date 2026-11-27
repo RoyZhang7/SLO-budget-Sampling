@@ -32,6 +32,7 @@ type shareState struct {
 	spent                         map[string]float64 // this period: everything the service kept, records at their cost
 	spentOut, spentOrd, dem, errs map[string]int
 	missN                         map[string]int // the central: how many misses the agents saw (they report the largest)
+	refShare, refCut              map[string]int // refusals per service this period (diagnostics)
 	recBySvc                      map[string]int // records per service this period
 	seenOrd                       map[string]int
 	miss                          map[string][]float64
@@ -40,6 +41,7 @@ type shareState struct {
 	recN                          int
 	recCost                       float64
 	lastShare                     map[string][10]float64
+	lastStats                     map[string]ShareStats // the period's counters, for ShareReports
 	lastRecords                   [2]float64
 	orderedSvcs                   []string
 }
@@ -87,6 +89,7 @@ func (s *Sampler) shReset() {
 	sh.spent = map[string]float64{}
 	sh.spentOut, sh.spentOrd, sh.dem, sh.errs, sh.seenOrd = map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	sh.missN, sh.recBySvc = map[string]int{}, map[string]int{}
+	sh.refShare, sh.refCut = map[string]int{}, map[string]int{}
 	sh.miss = map[string][]float64{}
 	sh.rec = map[string]float64{}
 }
@@ -135,6 +138,7 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 		} else {
 			sh.miss[svc] = append(sh.miss[svc], miss)
 			if miss < sh.cut[svc] {
+				sh.refCut[svc]++
 				return Decision{false, 0.0, "cutoff"}
 			}
 		}
@@ -144,6 +148,7 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 			ownO = sh.base[svc]
 		}
 		if spent >= ownO+sh.extra[svc]-math.Max(0.0, floor-float64(sh.spentOrd[svc])) {
+			sh.refShare[svc]++
 			return Decision{false, 0.0, "share"}
 		}
 		d := s.shareSpend(sp, req, 1.0, "outlier", true)
@@ -177,6 +182,7 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 	floor := cfg.BorrowFloorFrac * sh.base[svc]
 	sOrd := float64(sh.spentOrd[svc])
 	if sOrd >= sh.ord[svc] || (spent >= own && (sOrd >= floor || spent >= own+sh.extra[svc])) {
+		sh.refShare[svc]++
 		return Decision{false, p, "share"}
 	}
 	d := s.shareSpend(sp, req, p, "plan", true)
@@ -360,6 +366,7 @@ func (s *Sampler) sharePlan(period int) {
 	if cfg.RecordCharge == "common" {
 		off += s.recExp
 	}
+	off += s.cliExp // the client spans kept on the callers' plan rates (an agent's; zero in the replay, whose corpora hold server spans)
 	if cfg.KeepParent {
 		off += sh.parExp
 	}
@@ -522,6 +529,7 @@ func (s *Sampler) sharePlan(period int) {
 	}
 	// the period's record (tests): this period's allowances, what it kept, the outlier demand, the debt and the bank left
 	sh.lastShare = map[string][10]float64{}
+	sh.lastStats = s.shareStats()
 	for _, svc := range svcs {
 		c := cur[svc]
 		bv := make([]float64, 0, len(sh.bank[svc]))
@@ -533,6 +541,33 @@ func (s *Sampler) sharePlan(period int) {
 	}
 	sh.orderedSvcs = svcs
 	s.shReset()
+}
+
+// ShareReport is one service's account of the period that just ended and its allowances for the next, for the central's log
+// line (diagnostics).
+type ShareReport struct {
+	Service                       string
+	Base, Lent, Alloc, Extra, Ord float64 // the allowances in force in the period that ended
+	Spent                         float64 // what the service kept, records at their cost under record_charge service
+	Out, OrdKept, Dem, Err        int
+	RefusedShare, RefusedCutoff   int
+	Debt, Bank                    float64 // after the period's bookkeeping
+	NextBase, NextLent, NextExtra float64 // the allowances published for the next period
+	NextOrd, NextCut, NextPlanP   float64
+}
+
+// ShareReports is the per-service account of the period that just ended (after OnPeriodEnd, before the next LoadCounters).
+func (s *Sampler) ShareReports() []ShareReport {
+	sh := &s.sh
+	out := make([]ShareReport, 0, len(sh.orderedSvcs))
+	for _, svc := range sh.orderedSvcs {
+		c := sh.lastShare[svc]
+		x := sh.lastStats[svc]
+		out = append(out, ShareReport{Service: svc, Base: c[0], Lent: c[1], Alloc: c[2], Extra: c[3], Ord: c[4], Out: int(c[5]), OrdKept: int(c[6]), Dem: int(c[7]),
+			Debt: c[8], Bank: c[9], Spent: x.Spent, Err: x.Err, RefusedShare: x.RefusedShare, RefusedCutoff: x.RefusedCutoff,
+			NextBase: sh.base[svc], NextLent: sh.lent[svc], NextExtra: sh.extra[svc], NextOrd: sh.ord[svc], NextCut: sh.cut[svc], NextPlanP: s.planP[svc]})
+	}
+	return out
 }
 
 // LastShare is the share record of the period that just ended (tests): per service base, lent, borrowed, extra, ordinary
@@ -573,6 +608,57 @@ func (s *Sampler) ChargeRecord(service string, cost float64) {
 	s.sh.rec[service] += cost
 	s.sh.recBySvc[service]++
 }
+
+// ClientPlan decides a client span under the per-service budget: an ordinary span of its caller, kept when the request's coin (or
+// the span's, by plan_coin) falls under the caller's plan rate, outside the shares (the reference budgets server spans; the client
+// keeps' expected count per period comes off V* before the split, like roots and records).  The request budget still applies, and
+// a span forced by keep_parent is kept at p = 1 outside the shares too.
+func (s *Sampler) ClientPlan(sp *Span, req *RequestState) Decision {
+	if s.Cfg.KeepParent && s.forced[sp.SpanID] {
+		delete(s.forced, sp.SpanID)
+		return s.shareSpend(sp, req, 1.0, "parent", false)
+	}
+	p, ok := s.planP[sp.Service]
+	if !ok {
+		p = s.Cfg.InitialPlanP
+	}
+	switch s.Cfg.PlanCoin {
+	case "trace_hash":
+		if p <= 0.0 || s.planU(req) >= p {
+			return Decision{false, p, "plan_coin"}
+		}
+	case "hash":
+		if p <= 0.0 || (p < 1.0 && CoinU(sp.SpanID) >= p) {
+			return Decision{false, p, "plan_coin"}
+		}
+	default:
+		if p <= 0.0 || (p < 1.0 && s.rng.Random() >= p) {
+			return Decision{false, p, "plan_coin"}
+		}
+	}
+	if s.Cfg.BudgetScope == "local" {
+		b, ok := req.BudgetByHost[sp.Host]
+		if !ok {
+			b = req.Budget0
+		}
+		if b <= 0 {
+			return Decision{false, p, "budget"}
+		}
+		req.BudgetByHost[sp.Host] = b - 1
+	} else {
+		if req.Budget <= 0 {
+			return Decision{false, p, "budget"}
+		}
+		req.Budget--
+	}
+	s.cliKept++
+	s.keptTotal++
+	s.keptByReason["client"]++
+	return Decision{true, p, "plan"}
+}
+
+// CliExp is the client keeps' expected count per period (off V* before the split under the shares).
+func (s *Sampler) CliExp() float64 { return s.cliExp }
 
 // TakeReleases drains the decisions made after a span's end (the replay calls it after every OnEnd).
 func (s *Sampler) TakeReleases() []Release {

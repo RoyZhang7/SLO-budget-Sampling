@@ -47,16 +47,18 @@ type ShareAllow struct {
 
 // ShareStats is an agent's counters of one service for a period under the per-service budget.
 type ShareStats struct {
-	Spent   float64   `json:"spent"`            // kept spans, records at their cost
-	Out     int       `json:"out"`              // outliers kept
-	Ord     int       `json:"ord"`              // ordinary spans kept
-	Dem     int       `json:"dem"`              // outliers detected
-	Err     int       `json:"err"`              // of them, errors
-	SeenOrd int       `json:"seen_ord"`         // ordinary spans seen
-	Misses  []float64 `json:"misses,omitempty"` // the non-error outliers' misses, largest first, at most MaxReportedMisses
-	MissN   int       `json:"miss_n"`           // how many misses there were
-	Rec     float64   `json:"rec"`              // the records' cost
-	RecN    int       `json:"rec_n"`            // records
+	Spent         float64   `json:"spent"`            // kept spans, records at their cost
+	Out           int       `json:"out"`              // outliers kept
+	Ord           int       `json:"ord"`              // ordinary spans kept
+	Dem           int       `json:"dem"`              // outliers detected
+	Err           int       `json:"err"`              // of them, errors
+	SeenOrd       int       `json:"seen_ord"`         // ordinary spans seen
+	Misses        []float64 `json:"misses,omitempty"` // the non-error outliers' misses, largest first, at most MaxReportedMisses
+	MissN         int       `json:"miss_n"`           // how many misses there were
+	Rec           float64   `json:"rec"`              // the records' cost
+	RecN          int       `json:"rec_n"`            // records
+	RefusedShare  int       `json:"refused_share"`    // spans refused for the share (outliers and ordinary)
+	RefusedCutoff int       `json:"refused_cutoff"`   // outliers refused by the miss cutoff
 }
 
 // MaxReportedMisses bounds the misses an agent reports per service and period (a service decides at most a few thousand
@@ -99,6 +101,7 @@ type AgentStats struct {
 	SDKPolls         int                   `json:"sdk_polls"`         // SDK polls of /slobudget/sdk answered
 	Shares           map[string]ShareStats `json:"shares,omitempty"`  // per-service budget: the counters of the services decided here
 	Records          int                   `json:"records"`           // records exported this period (their own line)
+	ClientKept       int                   `json:"client_kept"`       // client spans kept under the shares (ClientPlan), off V* before the split
 	RecordCost       float64               `json:"record_cost"`       // ... and their cost in span units
 	Version          int                   `json:"version"`           // config version in force
 }
@@ -217,6 +220,24 @@ func (s *Sampler) EnableShares() {
 	}
 }
 
+// SeedEqualShare gives a service the agent has no allowance for an equal share of V* over n services (an agent before the
+// central's first update: the reference starts every service with an equal share); the central's allowances replace it.
+func (s *Sampler) SeedEqualShare(svc string, n int) {
+	if !s.sh.on {
+		return
+	}
+	if _, ok := s.sh.base[svc]; ok {
+		return
+	}
+	if n < 1 {
+		n = 1
+	}
+	sh := &s.sh
+	share := s.VStar / float64(n)
+	sh.base[svc], sh.lent[svc], sh.alloc[svc], sh.extra[svc], sh.ord[svc], sh.cut[svc] = share, 0, 0, 0, share, 0
+	sh.debt[svc] = 0
+}
+
 // Snapshot returns this period's counters for the stats report.
 func (s *Sampler) Snapshot(host string, period int64) AgentStats {
 	st := AgentStats{Host: host, Period: period, Requests: s.requests, SpansSvc: map[string]float64{}, Ndet: map[string]int{},
@@ -234,6 +255,7 @@ func (s *Sampler) Snapshot(host string, period int64) AgentStats {
 		st.Shares = s.shareStats()
 	}
 	st.Records, st.RecordCost = s.sh.recN, s.sh.recCost
+	st.ClientKept = s.cliKept
 	return st
 }
 
@@ -269,6 +291,12 @@ func (s *Sampler) shareStats() map[string]ShareStats {
 	}
 	for svc, v := range sh.recBySvc {
 		upd(svc, func(x *ShareStats) { x.RecN = v })
+	}
+	for svc, v := range sh.refShare {
+		upd(svc, func(x *ShareStats) { x.RefusedShare = v })
+	}
+	for svc, v := range sh.refCut {
+		upd(svc, func(x *ShareStats) { x.RefusedCutoff = v })
 	}
 	for svc, m := range sh.miss {
 		ms := append([]float64(nil), m...)
@@ -314,6 +342,7 @@ func (s *Sampler) LoadCounters(reports []AgentStats) {
 		s.requests += r.Requests
 		s.sh.recN += r.Records
 		s.sh.recCost += r.RecordCost
+		s.cliKept += r.ClientKept
 		s.keptTotal += r.KeptTotal
 		s.keptOutlier += r.KeptOutlier
 		for k, v := range r.KeptByReason {
@@ -385,6 +414,8 @@ func (s *Sampler) loadShares(reports []AgentStats) {
 			sh.missN[svc] += x.MissN
 			sh.rec[svc] += x.Rec
 			sh.recBySvc[svc] += x.RecN
+			sh.refShare[svc] += x.RefusedShare
+			sh.refCut[svc] += x.RefusedCutoff
 		}
 	}
 }
@@ -458,6 +489,9 @@ func (s *Sampler) Export(version int, period int64, cap float64) *CentralUpdate 
 
 // RecExp is the records' expected cost per period (what comes off V* before the split under record_charge common).
 func (s *Sampler) RecExp() float64 { return s.recExp }
+
+// RootExp is the roots' expected keeps per period (off V* before the split).
+func (s *Sampler) RootExp() float64 { return s.sh.rootExp }
 
 // KeptTotal / KeptOutlier of the current period (diagnostics).
 func (s *Sampler) KeptTotal() int   { return s.keptTotal }

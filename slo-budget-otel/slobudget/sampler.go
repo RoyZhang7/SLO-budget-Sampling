@@ -89,6 +89,9 @@ type Sampler struct {
 	sh        shareState // the per-service budget and the records (shares.go)
 	recExp    float64    // records: EWMA of their cost per period (off V* before the split, or off the unbounded plan target)
 	hasRecExp bool
+	cliKept   int // client spans kept this period under the shares (ClientPlan): outside the shares, off V* before the split
+	cliExp    float64
+	hasCliExp bool
 	PeriodLen float64 // the period in seconds (the rate index's rates are spans per second)
 	CapUnits  float64 // the collector cap in span units (overdraft_limit headroom)
 }
@@ -194,6 +197,7 @@ func (s *Sampler) ForceKeep(sp *Span, req *RequestState) Decision {
 
 func (s *Sampler) resetCounters() {
 	s.sh.recN, s.sh.recCost = 0, 0
+	s.cliKept = 0
 	s.nseen = map[string]int{}
 	s.coinDropped = map[string]int{}
 	s.ndet = map[string]int{}
@@ -586,6 +590,14 @@ func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 			s.recExp, s.hasRecExp = rc, true
 		} else {
 			s.recExp = (1-cfg.RateEwma)*s.recExp + cfg.RateEwma*rc
+		}
+	}
+	if s.sh.on { // the client keeps (ClientPlan) come off V* before the split
+		ck := float64(s.cliKept)
+		if !s.hasCliExp {
+			s.cliExp, s.hasCliExp = ck, true
+		} else {
+			s.cliExp = (1-cfg.RateEwma)*s.cliExp + cfg.RateEwma*ck
 		}
 	}
 	s.replan(vStar)

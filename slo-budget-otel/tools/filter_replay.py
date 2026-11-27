@@ -240,12 +240,18 @@ def main() -> int:
     ap.add_argument("--headroom", type=float, default=RATE_HEADROOM, help="the filter's coin headroom (sdk/filter RateHeadroom)")
     ap.add_argument("--plan-coin", choices=("span", "trace_hash"), default=PLAN_COIN, help="the plan coin's input, as the agent's plan_coin")
     ap.add_argument("--interior-export", action="store_true", help="the change set: the filter exports every server span with children")
+    ap.add_argument("--change-set", action="store_true", help="the agent replays run the 2026-11-27 change set (shares by volume, across + overdraft D 2, "
+                    "the 10 %% floor, the rate-indexed table, records); implies --plan-coin trace_hash and --interior-export")
     ap.add_argument("--smooth", type=int, default=BudgetConfig().table_smooth, help="threshold smoothing K of both agent runs (table_smooth)")
     ap.add_argument("--slack", type=float, default=0.03, help="the filter's threshold slack: it passes spans over (1 - slack) x b (sdk/filter ThresholdSlack)")
     ap.add_argument("--out")
     a = ap.parse_args()
     RATE_HEADROOM = a.headroom
     PLAN_COIN, INTERIOR_EXPORT = a.plan_coin, a.interior_export
+    if a.change_set:
+        PLAN_COIN, INTERIOR_EXPORT = "trace_hash", True
+        ARM.update(budget_split="volume", borrow="across+overdraft", borrow_periods=2, borrow_floor_frac=0.1, table_mode="rate", rate_alpha=0.1,
+                   records="interior_kept")
     ARM["plan_coin"] = "trace_hash" if PLAN_COIN == "trace_hash" else "hash"   # both agent replays draw the same coin as the filter
     if a.synthetic:
         from slo_budget_sim.synthetic import build_scenario
