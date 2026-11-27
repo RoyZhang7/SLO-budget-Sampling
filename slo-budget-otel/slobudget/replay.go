@@ -138,7 +138,12 @@ func Replay(c *Corpus, cfg Config, vStar, cap float64, seed uint64, oracle *Cali
 			req = &RequestState{TraceID: sp.TraceID, Route: sp.Route, Class: sp.ReqClass}
 			reqs[sp.TraceID] = req
 		}
-		d := s.OnEnd(sp, req)
+		var d Decision
+		if sp.IsClient { // the caller's agent decides it on the plan alone (client_spans plan)
+			d = s.ClientEnd(sp, req)
+		} else {
+			d = s.OnEnd(sp, req)
+		}
 		st.Spans++
 		if d.Keep {
 			admit(ev.idx, d.P, d.Reason)

@@ -1044,6 +1044,9 @@ func (a *agent) handleSDK(w http.ResponseWriter, r *http.Request) {
 		PlanP    map[string]float64                       `json:"plan_p,omitempty"` // service -> ordinary-span rate: its plan coin's rate
 		PlanCoin string                                   `json:"plan_coin"`        // span | hash | trace_hash: the coin the filter must draw
 	}{a.version, a.s.B, a.host, a.cfg.Period.Seconds(), a.last.Period, a.last.BTable, a.last.PlanP, a.cfg.Sampler.PlanCoin}
+	if a.last.PlanPub != nil { // filter_on: the filter polls the published rates, the decisions use the effective ones
+		out.PlanP = a.last.PlanPub
+	}
 	a.stats.sdkPolls++
 	a.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")

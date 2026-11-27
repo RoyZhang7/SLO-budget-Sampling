@@ -254,7 +254,12 @@ class BudgetConfig:
     escalate_bypass_budget: bool = False   # escalated spans skip the request budget (host pool still applies)
     budget_scope: str = "shared"    # shared: one counter per request; local: per (request, host)
     keep_parent: bool = False       # also keep the parent of a kept outlier
+    keep_parent_anchor: bool = True  # keep_parent: also its checkpoint anchor (the caller's server span) when the parent is a
+                                     # client span, as the live agent does (keep_parent_anchor)
     unbounded: bool = False         # threshold-only: no budget, no pool, N_need = inf
+    filter_on: bool = False         # the in-service filter is deployed: a rise of a service's ordinary plan rate takes effect one
+                                    # period after it is published (the filter, one table stale, then never drops a span the agent
+                                    # keeps); cuts and the outlier allowances apply at once
     calib_source: str = "kept"      # kept | plan | frozen | oracle   (see module docstring)
     table: str | None = None        # deprecated alias: "oracle" -> calib_source oracle, "calibrated" -> kept
     freeze_trigger: str = "rate"    # frozen source: rate (outlier rate vs healthy rate) | count (over N_need)
@@ -447,7 +452,9 @@ class BudgetSampler(Sampler):
         self._allow: dict[str, float] = {}          # credit / reserve left per host this period
         self._allow_total: dict[str, float] = {}
         self._set_pools()
-        self._plan_p: dict[str, float] = {}
+        self._plan_p: dict[str, float] = {}         # the ordinary rates the decisions use
+        self._plan_pub: dict[str, float] = {}       # the rates as published (what the in-service filter polls); = _plan_p unless filter_on
+        self._plan_prev_pub: dict[str, float] = {}  # ... as published at the previous period's end
         self._plan_scale: dict[str, float] = {}     # per host: plan-rate factor repaying last period's credit
         self._svc_host: dict[str, str] = {}
         self._esc: dict[int, bool] = {}
@@ -478,6 +485,7 @@ class BudgetSampler(Sampler):
         self._kept_total = 0
         self._kept_by_reason: dict[str, int] = {}
         self._debt: dict[str, int] = {}
+        self._cli_kept = 0                           # client spans kept outside the shares this period (off V* before the split)
 
     def _set_pools(self) -> None:
         """Split each host's per-period pool into the main pool and the credit /
@@ -562,6 +570,8 @@ class BudgetSampler(Sampler):
         if not self.calibrated:
             return
         if self.cfg.calib_source == "plan" and reason not in ("plan", "root"):
+            return
+        if span.kind == "client":                # the caller's view of a call: the central calibrates server spans only
             return
         self.cal.observe(span, p)
 
@@ -673,6 +683,15 @@ class BudgetSampler(Sampler):
             outlier = miss > cfg.outlier_margin or not span.status_ok      # margin 0: the plain over-T rule
         return outlier, max(0.0, miss)
 
+    def _force_parent(self, span: Span) -> None:
+        """keep_parent: the kept outlier's parent (the caller's CLIENT span when the corpus has them) and, with
+        keep_parent_anchor, its checkpoint anchor (the caller's server span), as the live agent forces them."""
+        p = span.parent_idx
+        self._forced.add(p)
+        par = self.spans[p]
+        if self.cfg.keep_parent_anchor and par.kind == "client" and par.parent_idx >= 0:
+            self._forced.add(par.parent_idx)
+
     def _decide_span(self, span: Span, req: RequestState) -> tuple[bool, float, str]:
         """The Decide(...) of the plan: reads the span, the baggage and the
         per-period counters only."""
@@ -698,7 +717,7 @@ class BudgetSampler(Sampler):
                 self._nseen[svc] = self._nseen.get(svc, 0) + 1
                 keep, p, reason = self._spend(span, req, 1.0, "outlier", skip_budget=True)
                 if keep and cfg.keep_parent and span.parent_idx >= 0:
-                    self._forced.add(span.parent_idx)
+                    self._force_parent(span)
                 return keep, p, reason
             if self._exhausted(span, req):
                 return self._try_credit(span, req, miss, self._exhausted_reason)
@@ -715,7 +734,7 @@ class BudgetSampler(Sampler):
                 return False, p, "outlier_coin"
             keep, p, reason = self._spend(span, req, p, "outlier")
             if keep and cfg.keep_parent and span.parent_idx >= 0:
-                self._forced.add(span.parent_idx)
+                self._force_parent(span)
             return keep, p, reason
         p = self._plan_p.get(svc, cfg.initial_plan_p) * self._plan_scale.get(span.host, 1.0)
         if cfg.plan_coin in ("trace", "trace_hash"):
@@ -746,6 +765,7 @@ class BudgetSampler(Sampler):
         self._sh_root_exp: float | None = None          # EWMA of the root keeps per period (they stay outside the shares)
         self._sh_r_exp: dict[str, float] = {}           # records: EWMA of each service's record cost per period
         self._sh_par_exp: float | None = None           # keep_parent: EWMA of the forced parents kept per period (off V*)
+        self._sh_cli_exp: float | None = None           # EWMA of the client keeps per period (outside the shares, off V*)
         self._sh_reset()
 
     def _sh_reset(self) -> None:
@@ -781,6 +801,8 @@ class BudgetSampler(Sampler):
         svc = span.service
         own = self._sh_base.get(svc, 0.0) - self._sh_lent.get(svc, 0.0)
         spent = self._sh_spent.get(svc, 0)
+        if span.dropped_before:            # an in-service filter's dropped ordinary spans: seen by the service (the ordinary rate's denominator)
+            self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + span.dropped_before
         outlier, miss = self._outlier_test(span)
         if outlier:
             self._ndet[svc] = self._ndet.get(svc, 0) + 1
@@ -799,7 +821,7 @@ class BudgetSampler(Sampler):
             if keep:
                 self._sh_spent_out[svc] = self._sh_spent_out.get(svc, 0) + 1
                 if cfg.keep_parent and span.parent_idx >= 0:
-                    self._forced.add(span.parent_idx)
+                    self._force_parent(span)
             return keep, p, reason
         self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + 1
         p = self._plan_p.get(svc, cfg.initial_plan_p)
@@ -895,6 +917,7 @@ class BudgetSampler(Sampler):
         off = self._sh_root_exp or 0.0
         if common:
             off += self.rec_exp or 0.0
+        off += self._sh_cli_exp or 0.0                  # the client spans kept on the callers' plan rates (outside the shares)
         if cfg.keep_parent:
             off += self._sh_par_exp or 0.0
         v_eff = max(cfg.ordinary_floor * v_star, v_star - off)
@@ -932,6 +955,7 @@ class BudgetSampler(Sampler):
             rest = {s: room[s] for s in svcs if s not in need and room[s] > 1e-9}
             got.update(_maxmin(left, rest))
             room = {s: got.get(s, 0.0) for s in svcs}
+        newp: dict[str, float] = {}                     # the next period's ordinary rates, published once below
         for s in svcs:
             debt = self._sh_debt.get(s, 0.0)
             if common:
@@ -954,7 +978,8 @@ class BudgetSampler(Sampler):
                 self._sh_cut[s] = float("inf")
             else:
                 self._sh_cut[s] = misses[k - 1]
-            self._plan_p[s] = min(1.0, ordv / max(1.0, self._sh_n_exp.get(s, 0.0)))
+            newp[s] = min(1.0, ordv / max(1.0, self._sh_n_exp.get(s, 0.0)))
+        self._publish_plan({**self._plan_pub, **newp})
         # the period's record: its allowances, what it kept (outliers, ordinary), the outlier demand, and the debt and the bank
         # left after its bookkeeping
         self._diag[-1]["share"] = {s: (round(cur[s][0], 3), round(cur[s][1], 3), round(cur[s][2], 3), round(cur[s][3], 3),
@@ -963,6 +988,7 @@ class BudgetSampler(Sampler):
                                       round(sum(e[1] for e in self._sh_bank.get(s, [])), 3)) for s in svcs}
         self._diag[-1]["off_v_star"] = (round(self._sh_root_exp, 3), round(self.rec_exp or 0.0, 3) if common else 0.0,
                                        round(self._sh_par_exp, 3) if cfg.keep_parent else 0.0)
+        self._diag[-1]["clients_off_v_star"] = round(self._sh_cli_exp or 0.0, 3)
         self._sh_reset()
 
     def _ahead_of_pace(self, host: str) -> bool:
@@ -982,8 +1008,12 @@ class BudgetSampler(Sampler):
         self._spans_svc[service] = self._spans_svc.get(service, 0) + n
         self._spans_host[host] = self._spans_host.get(host, 0) + n
         self._svc_host[service] = host
+        if self.cfg.budget_split != "pool":        # ... and by its share's ordinary count (they are ordinary spans by construction)
+            self._sh_seen_ord[service] = self._sh_seen_ord.get(service, 0) + n
 
     def on_end(self, span: Span, req: RequestState, t: float) -> tuple[bool, float, str]:
+        if span.kind == "client":
+            return self._on_client_end(span, req, t)
         self._cur, self._draw = span.span_id, 0
         self._t = t
         self._spans_host[span.host] = self._spans_host.get(span.host, 0) + 1 + span.dropped_before
@@ -999,8 +1029,72 @@ class BudgetSampler(Sampler):
         if self.cfg.records != "none":
             if out[0]:
                 req.kept_n += 1
-            elif span.children:
+            elif span.children or span.interior:          # interior: the SDK's mark survives a filter's drop of the children
                 req.rec_cands.append(span)
+        return out
+
+    def _on_client_end(self, span: Span, req: RequestState, t: float) -> tuple[bool, float, str]:
+        """A CLIENT span, decided as the live agent decides it (client_spans plan): an ordinary span of its caller, never an
+        outlier and never a calibration sample (the central calibrates server spans only, see _observe).  Under the pool it
+        is the plan branch of _decide_span alone (the agent's planOnly: on_end with the table hidden and the status ok): it
+        counts as a span of its service and host, pays the request budget and the host pool, and its keep counts in the
+        plan's volume.  Under the per-service budget it stays outside the shares (the agent's ClientPlan): the caller's plan
+        rate on the request's coin, the request budget, none of the shares' counters; the client keeps' expected count per
+        period comes off V* before the split (_share_plan).  A keep marks the request kept for its records (the agent's kept
+        notice)."""
+        cfg = self.cfg
+        self._t = t
+        svc = span.service
+        if cfg.budget_split != "pool":
+            if cfg.keep_parent and span.idx in self._forced:
+                self._forced.discard(span.idx)
+                out = self._share_spend(span, req, 1.0, "parent", charge=False)
+            else:
+                p = self._plan_p.get(svc, cfg.initial_plan_p)
+                if cfg.plan_coin in ("trace", "trace_hash"):
+                    taken = p <= 0.0 or self._plan_u(req) >= p
+                elif cfg.plan_coin == "hash":
+                    taken = p <= 0.0 or (p < 1.0 and coin_u(span.span_id) >= p)
+                else:
+                    taken = p <= 0.0 or (p < 1.0 and self.rng.random() >= p)
+                if taken:
+                    out = (False, p, "plan_coin")
+                else:
+                    if cfg.budget_scope == "local":
+                        b = req.budget_by_host.get(span.host, req.budget0)
+                        ok = b > 0
+                        if ok:
+                            req.budget_by_host[span.host] = b - 1
+                    else:
+                        ok = req.budget > 0
+                        if ok:
+                            req.budget -= 1
+                    if not ok:
+                        out = (False, p, "budget")
+                    else:
+                        self._cli_kept += 1
+                        self._kept_total += 1
+                        self._kept_by_reason["client"] = self._kept_by_reason.get("client", 0) + 1
+                        out = (True, p, "plan")
+        else:
+            self._cur, self._draw = span.span_id, 0
+            self._spans_host[span.host] = self._spans_host.get(span.host, 0) + 1 + span.dropped_before
+            self._svc_host[svc] = span.host
+            self._spans_svc[svc] = self._spans_svc.get(svc, 0) + 1 + span.dropped_before
+            if cfg.keep_parent and span.idx in self._forced:
+                self._forced.discard(span.idx)
+                out = self._spend(span, req, 1.0, "parent")
+            else:
+                p = self._plan_p.get(svc, cfg.initial_plan_p) * self._plan_scale.get(span.host, 1.0)
+                if cfg.plan_coin in ("trace", "trace_hash"):
+                    taken = p <= 0.0 or self._plan_u(req) >= p
+                elif cfg.plan_coin == "hash":
+                    taken = p <= 0.0 or (p < 1.0 and coin_u(span.span_id) >= p)
+                else:
+                    taken = p <= 0.0 or (p < 1.0 and self.rng.random() >= p)
+                out = (False, p, "plan_coin") if taken else self._spend(span, req, p, "plan")
+        if cfg.records != "none" and out[0]:
+            req.kept_n += 1
         return out
 
     def _plan_u(self, req: RequestState) -> float:
@@ -1012,7 +1106,7 @@ class BudgetSampler(Sampler):
         """records interior_kept: at the request's end (its root ends last), every interior span that was not kept leaves as a
         record if a span of the request was kept; each record is charged to its service's share."""
         cands = req.rec_cands
-        if not root_kept and root.children:
+        if not root_kept and (root.children or root.interior):
             cands = cands + [root]
         if (req.kept_n > 0 or root_kept) and cands:
             c = self.cfg.ckpt_record_cost
@@ -1078,6 +1172,7 @@ class BudgetSampler(Sampler):
 
     def on_period_end(self, period: int, collector_volume: float) -> None:
         cfg, v_star = self.cfg, self.ctx.v_star
+        self._plan_prev_pub = dict(self._plan_pub)     # the rates published at the previous period's end (the rise rule's reference)
         if self.calibrated:
             rates = ({s: n / self.ctx.corpus.period for s, n in self._spans_svc.items()} if cfg.table_mode == "rate" else None)
             if cfg.calib_source == "frozen":
@@ -1124,6 +1219,9 @@ class BudgetSampler(Sampler):
         if cfg.records != "none":
             rc = self._rec_cost
             self.rec_exp = float(rc) if self.rec_exp is None else (1 - cfg.rate_ewma) * self.rec_exp + cfg.rate_ewma * rc
+        if cfg.budget_split != "pool":                  # the client keeps (outside the shares) come off V* before the split
+            ck = float(self._cli_kept)
+            self._sh_cli_exp = ck if self._sh_cli_exp is None else (1 - cfg.rate_ewma) * self._sh_cli_exp + cfg.rate_ewma * ck
         self._replan(v_star)
         debt = dict(self._debt)
         self._plan_scale = self._repayment(debt) if cfg.outlier_credit == "credit" else {}
@@ -1146,6 +1244,17 @@ class BudgetSampler(Sampler):
         else:
             self._reset_counters()
         self._period_idx = period + 1
+
+    def _publish_plan(self, new: dict[str, float]) -> None:
+        """The next period's ordinary rates: published for the in-service filter's poll (_plan_pub) and in force for the decisions
+        (_plan_p).  With filter_on a service's rise takes effect one period after its publication, so that the filter, at most one
+        table stale, has a rate at least the one the agent decides at; a cut applies at once."""
+        if self.cfg.filter_on:
+            prev = self._plan_prev_pub                      # not _plan_pub: _replan and _share_plan both publish within one period end
+            self._plan_p = {s: (min(p, prev[s]) if s in prev else p) for s, p in new.items()}
+        else:
+            self._plan_p = dict(new)
+        self._plan_pub = dict(new)
 
     def _repayment(self, debt: dict[str, int]) -> dict[str, float]:
         """Plan-rate factor per host for the next period that removes the
@@ -1202,11 +1311,11 @@ class BudgetSampler(Sampler):
             target = per_request * self.R_exp
         if cfg.plan == "uniform":
             p = min(1.0, target / total)
-            self._plan_p = {svc: p for svc in self.N_exp}
+            self._publish_plan({svc: p for svc in self.N_exp})
         elif cfg.plan == "sqrt":
             w = {svc: math.sqrt(n) for svc, n in self.N_exp.items()}
             wsum = sum(w.values())
-            self._plan_p = {svc: min(1.0, (target * w[svc] / wsum) / max(1.0, n)) for svc, n in self.N_exp.items()}
+            self._publish_plan({svc: min(1.0, (target * w[svc] / wsum) / max(1.0, n)) for svc, n in self.N_exp.items()})
         else:
             raise ValueError(f"unknown plan {cfg.plan}")
 

@@ -12,10 +12,10 @@ import "math"
 
 // Span is one finished span as the decider sees it.
 type Span struct {
-	Idx       int     // dense index in a corpus (replay only)
+	Idx       int // dense index in a corpus (replay only)
 	SpanID    uint64
 	TraceID   uint64
-	ParentIdx int     // -1 for a root (replay); the processor sets IsRoot directly
+	ParentIdx int // -1 for a root (replay); the processor sets IsRoot directly
 	IsRoot    bool
 	Service   string
 	Host      string
@@ -36,6 +36,12 @@ type Span struct {
 	// Interior: the span has children (records interior_kept: a server span with children is a checkpoint with descendants at
 	// the deployed distance 2, where every server span sits at an even depth).
 	Interior bool
+	// IsClient: a CLIENT span of its service, the caller's view of a call (replay): the plan alone, never an outlier or a
+	// calibration sample (ClientEnd).
+	IsClient bool
+	// AnchorSpanID (replay): the checkpoint anchor's span id when the parent is a client span (the caller's server span, the
+	// parent's parent); keep_parent_anchor forces it next to the parent, as the agent does from the _br attribute.
+	AnchorSpanID uint64
 }
 
 // CoinU is the plan coin's value for a span id, in [0, 1): a fixed mix of the id (splitmix64's finaliser), the same in

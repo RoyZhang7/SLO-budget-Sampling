@@ -25,6 +25,9 @@ class Span:
     children: list = field(default_factory=list)   # child span indexes
     wait: float = 0.0       # from the request's arrival at the pod to this span's start (0: no arrival known, or a later one)
     dropped_before: int = 0  # ordinary spans of the service an in-service filter dropped before this one (they count as seen)
+    kind: str = "server"     # server (the handler's span) | client (the caller's view of a call: the plan alone, never an outlier)
+    interior: bool = False   # the span has children in the full trace (the SDK's _d mark): a record candidate even when an in-service
+                             # filter dropped its children (then `children` is empty in the filtered corpus)
 
     @property
     def end(self) -> float:
@@ -152,6 +155,9 @@ class Corpus:
                 sp.depth = d
                 stack.extend((c, d + 1) for c in sp.children)
         for s in self.spans:
+            if s.kind == "client":
+                s.own = 0.0                  # the caller's view of a call: the agent computes no own time for it
+                continue
             if s.own > 0.0:
                 continue                     # generator truth already present
             if s.children:

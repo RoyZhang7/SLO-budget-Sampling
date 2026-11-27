@@ -22,10 +22,11 @@ type CentralUpdate struct {
 	NNeed    float64                                  `json:"n_need"`
 	VStar    float64                                  `json:"v_star"`
 	Cap      float64                                  `json:"cap"`
-	Table    map[string]map[string]map[string]float64 `json:"table"`     // route -> class -> service -> T (s)
-	BTable   map[string]map[string]map[string]float64 `json:"btable"`    // route -> class -> service -> own-time share b (s), Stage 2d
-	PlanP    map[string]float64                       `json:"plan_p"`    // service -> ordinary-span rate
-	PoolFull map[string]float64                       `json:"pool_full"` // host -> span units per period
+	Table    map[string]map[string]map[string]float64 `json:"table"`              // route -> class -> service -> T (s)
+	BTable   map[string]map[string]map[string]float64 `json:"btable"`             // route -> class -> service -> own-time share b (s), Stage 2d
+	PlanP    map[string]float64                       `json:"plan_p"`             // service -> ordinary-span rate in force (the decisions)
+	PlanPub  map[string]float64                       `json:"plan_pub,omitempty"` // ... as published (the in-service filter's poll); absent: plan_p
+	PoolFull map[string]float64                       `json:"pool_full"`          // host -> span units per period
 	Frozen   []string                                 `json:"frozen"`
 	Services int                                      `json:"services"`
 	Peers    map[string]string                        `json:"peers"` // agent host -> kept-notice address (ip:port)
@@ -176,6 +177,14 @@ func (s *Sampler) ApplyCentral(u *CentralUpdate, host string) {
 		s.planP = map[string]float64{}
 		for svc, p := range u.PlanP {
 			s.planP[svc] = p
+		}
+		pub := u.PlanPub
+		if pub == nil {
+			pub = u.PlanP
+		}
+		s.planPub = map[string]float64{}
+		for svc, p := range pub {
+			s.planPub[svc] = p
 		}
 	}
 	if pf, ok := u.PoolFull[host]; ok && pf > 0 {
@@ -480,6 +489,12 @@ func (s *Sampler) Export(version int, period int64, cap float64) *CentralUpdate 
 	}
 	for svc, p := range s.planP {
 		u.PlanP[svc] = p
+	}
+	if s.Cfg.FilterOn {
+		u.PlanPub = map[string]float64{}
+		for svc, p := range s.planPub {
+			u.PlanPub[svc] = p
+		}
 	}
 	for h, pf := range s.poolFull {
 		u.PoolFull[h] = pf

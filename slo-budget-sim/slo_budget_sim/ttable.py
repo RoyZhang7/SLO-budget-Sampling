@@ -377,6 +377,8 @@ def oracle_table(reference: Corpus, q: float = 0.95, use_class: bool = True, wit
     cal = Calibrator(reference.graph, reference.routes_slo, q=q, min_class_samples=MIN_SAMPLES,
                      window=1, use_class=use_class, within=within)
     for s in reference.spans:
+        if getattr(s, "kind", "server") == "client":     # the caller's view of a call: the central calibrates server spans only
+            continue
         cal.observe(s, 1.0)
     cal.end_period()
     return cal

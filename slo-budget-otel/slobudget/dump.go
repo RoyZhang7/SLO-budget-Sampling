@@ -49,6 +49,8 @@ type EventsDump struct {
 		Own       []float64 `json:"own"`
 		Wait      []float64 `json:"wait"`           // absent: no span has an arrival
 		Dropped   []int     `json:"dropped_before"` // absent: no in-service filter
+		Kind      []string  `json:"kind"`           // server | client; absent: server spans only
+		Interior  []bool    `json:"interior"`       // the SDK's _d mark (a filtered corpus); absent: a span with children is interior
 	} `json:"spans"`
 	// an in-service filter's count records, handed to the sampler at the period's end (before on_period_end)
 	CountRecords []CountRecord `json:"count_records"`
@@ -117,13 +119,22 @@ func LoadEvents(path string) (*EventsDump, *Corpus, error) {
 		if len(d.Spans.Dropped) == n {
 			c.Spans[i].DroppedBefore = d.Spans.Dropped[i]
 		}
+		if len(d.Spans.Kind) == n {
+			c.Spans[i].IsClient = d.Spans.Kind[i] == "client"
+		}
+		if len(d.Spans.Interior) == n {
+			c.Spans[i].Interior = d.Spans.Interior[i]
+		}
 		if c.Spans[i].IsRoot {
 			c.Roots = append(c.Roots, i)
 		}
 	}
-	for i := range c.Spans { // keep_parent forces the parent by span id
+	for i := range c.Spans { // keep_parent forces the parent by span id, and the anchor behind a client span
 		if p := c.Spans[i].ParentIdx; p >= 0 {
 			c.Spans[i].ParentSpanID = c.Spans[p].SpanID
+			if pp := c.Spans[p].ParentIdx; c.Spans[p].IsClient && pp >= 0 {
+				c.Spans[i].AnchorSpanID = c.Spans[pp].SpanID
+			}
 		}
 	}
 	return &d, c, nil

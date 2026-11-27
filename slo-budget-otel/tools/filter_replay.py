@@ -57,7 +57,7 @@ class Recorder(BudgetSampler):
 
     def on_period_end(self, period, volume):
         super().on_period_end(period, volume)
-        self.tables[period] = (dict(self.cal.b), dict(self._plan_p))
+        self.tables[period] = (dict(self.cal.b), dict(getattr(self, "_plan_pub", None) or self._plan_p))   # what the SDK polls
         self.frozen[period] = set(self._frozen)
 
 
@@ -133,6 +133,7 @@ def filter_corpus(corpus, tables, margin_free=True, lag=1, no_arrival=0.0, seed=
         s.idx = n
         s.parent_idx = ancestor(i)
         s.children = [new[c] for c in s.children if c in new]
+        s.interior = bool(spans[i].children)         # the SDK's _d mark: interior in the full trace, whatever the filter dropped
         s.dropped_before = before
         out.spans.append(s)
     out.roots = [new[r] for r in corpus.roots if r in new]
@@ -203,6 +204,11 @@ def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name=
     differ = sorted((spans[i].start + spans[i].duration, i) for i in set(kept_a) | set(kept_b_orig) if kept_a.get(i) != kept_b_orig.get(i))
     first = [{"idx": i, "period": int((t - corpus.t0) // corpus.period), "service": spans[i].service, "agent_on_all": kept_a.get(i), "agent_on_filtered": kept_b_orig.get(i), "filter": why.get(i)} for t, i in differ[:8]]
     differ = [i for _, i in differ]
+    by_kind = {}
+    for i in differ:
+        key = f"{kept_a.get(i)} | {kept_b_orig.get(i)} | filter {why.get(i)}"
+        by_kind[key] = by_kind.get(key, 0) + 1
+    by_kind = dict(sorted(by_kind.items(), key=lambda kv: -kv[1]))
     fault = getattr(corpus, "fault_window", None)
 
     def split(pred):
@@ -216,7 +222,7 @@ def run(corpus, v_star, cap, seed, lag, no_arrival, flush=True, dump=None, name=
         return c
     res = {"spans": len(spans), "kept_by_agent_on_all": len(kept_a), "kept_by_agent_on_filtered": len(kept_b), "passed": len(fc.spans), "passed_share": len(fc.spans) / len(spans),
            "dropped_by_filter_but_kept_by_agent": len(dropped_but_kept), "examples": dropped_but_kept[:10], "dropped_but_kept_by_class": by_class,
-           "dropped_but_kept_slack": slack_summary, "dropped_but_kept_rate_headroom": head_summary, "flush": flush, "dropped_but_kept_details": det, "decisions_that_differ": len(differ), "differ_examples": differ[:10], "first_differences": first,
+           "dropped_but_kept_slack": slack_summary, "dropped_but_kept_rate_headroom": head_summary, "flush": flush, "dropped_but_kept_details": det, "decisions_that_differ": len(differ), "differ_by_kind": by_kind, "differ_examples": differ[:10], "first_differences": first,
            "identical": not differ, "all": split(lambda s: True)}
     if fault:
         f0, f1 = fault
@@ -253,6 +259,7 @@ def main() -> int:
         ARM.update(budget_split="volume", borrow="across+overdraft", borrow_periods=2, borrow_floor_frac=0.1, table_mode="rate", rate_alpha=0.1,
                    records="interior_kept")
     ARM["plan_coin"] = "trace_hash" if PLAN_COIN == "trace_hash" else "hash"   # both agent replays draw the same coin as the filter
+    ARM["filter_on"] = True      # both agents run as the agent does with the filter deployed: a rise of a service's ordinary rate takes effect one period late
     if a.synthetic:
         from slo_budget_sim.synthetic import build_scenario
         corpus, _ = build_scenario(a.synthetic, a.seed)

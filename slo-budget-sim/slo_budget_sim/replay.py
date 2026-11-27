@@ -179,7 +179,8 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
                     req = RequestState(s.trace_id, s.route, s.req_class)
                     reqs[s.trace_id] = req
                     sampler.on_root_start(s, req, t)
-                sampler.on_start(s, req, t)
+                if s.kind != "client":                # the agent takes no start event for a client span
+                    sampler.on_start(s, req, t)
         else:
             req = reqs.get(s.trace_id)
             if req is None:

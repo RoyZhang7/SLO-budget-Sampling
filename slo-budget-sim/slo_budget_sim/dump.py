@@ -71,6 +71,10 @@ def events_dump(corpus: Corpus, cfg, v_star: float, cap: float, rng_seed: int, a
     }
     if any(s.wait for s in spans):
         out["spans"]["wait"] = [s.wait for s in spans]
+    if any(s.kind == "client" for s in spans):
+        out["spans"]["kind"] = [s.kind for s in spans]
+    if any(s.interior for s in spans):
+        out["spans"]["interior"] = [bool(s.interior) for s in spans]
     if getattr(corpus, "count_records", None):
         out["count_records"] = [{"period": int(per), "service": svc, "host": host, "n": int(n)}
                                 for per, recs in sorted(corpus.count_records.items()) for svc, host, n in recs]
@@ -113,15 +117,16 @@ def add_waits(corpus: Corpus, seed: int) -> None:
     for s in corpus.spans:
         w = 0.0003 * math.exp(0.6 * rng.gauss(0.0, 1.0))
         lo, hi = onsets.get(s.service, (math.inf, math.inf))
-        s.wait = 0.0 if s.parent_idx < 0 else w * (20.0 if lo <= s.start < hi else 1.0)
+        s.wait = 0.0 if (s.parent_idx < 0 or s.kind == "client") else w * (20.0 if lo <= s.start < hi else 1.0)   # the agent stamps server spans only
 
 
 def dump_replay(scenario: str, seed: int, volume_frac: float, out_dir: Path, arm: str = "chosen-v2",
                 overrides: dict | None = None, cap_factor: float = 1.25,
-                stages: dict[str, dict[str, list[list[str]]]] | None = None, waits: bool = False) -> tuple[Path, Path]:
+                stages: dict[str, dict[str, list[list[str]]]] | None = None, waits: bool = False,
+                client_spans: bool = False) -> tuple[Path, Path]:
     """Build the scenario, replay the arm exactly as the experiments do and write both files.  `stages` gives the
     corpus's and its reference's call graph sequential stages, `waits` their spans arrivals (add_waits)."""
-    corpus, reference = build_scenario(scenario, seed)
+    corpus, reference = build_scenario(scenario, seed, **({"client_spans": True} if client_spans else {}))
     if stages:
         for c in (corpus, reference):
             set_stages(c, stages)
@@ -137,7 +142,8 @@ def dump_replay(scenario: str, seed: int, volume_frac: float, out_dir: Path, arm
     rng_seed = 1000 + seed
     res = replay(corpus, sampler, v_star, cap, seed=rng_seed, oracle=oracle)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{scenario}-s{seed}-v{volume_frac:g}" + ("-stages" if stages else "") + ("-waits" if waits else "")
+    stem = (f"{scenario}-s{seed}-v{volume_frac:g}" + ("-stages" if stages else "") + ("-waits" if waits else "")
+            + ("-clients" if client_spans else ""))
     ev, de = out_dir / f"{stem}.events.json", out_dir / f"{stem}.decisions.json"
     with open(ev, "w", encoding="utf-8") as f:
         json.dump(events_dump(corpus, sampler.cfg, v_star, cap, rng_seed, arm, scenario, seed, oracle), f)

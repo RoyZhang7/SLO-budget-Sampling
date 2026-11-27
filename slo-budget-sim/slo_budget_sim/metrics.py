@@ -128,8 +128,10 @@ class CorpusArrays:
         self.B = B
         self.own = np.fromiter((s.own for s in spans), dtype=float, count=n)
         status = np.fromiter((s.status_ok for s in spans), dtype=bool, count=n)
-        self.truth = (~np.isnan(T) & (self.duration > T)) | ~status
-        self.truth_own = (~np.isnan(B) & (self.own > B)) | ~status          # Stage 2d: own time over its share
+        # a CLIENT span is the caller's view of a call: never a true outlier (no arm tests it, the central never calibrates it)
+        self.is_server = np.fromiter((getattr(s, "kind", "server") != "client" for s in spans), dtype=bool, count=n)
+        self.truth = ((~np.isnan(T) & (self.duration > T)) | ~status) & self.is_server
+        self.truth_own = ((~np.isnan(B) & (self.own > B)) | ~status) & self.is_server          # Stage 2d: own time over its share
         self.parent = np.fromiter((max(s.parent_idx, 0) for s in spans), dtype=np.int64, count=n)
         slo = np.array([corpus.routes_slo.get(s.route, np.inf) for s in spans])
         self.root_violates = self.is_root & (self.duration > slo)

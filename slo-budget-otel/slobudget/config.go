@@ -34,24 +34,30 @@ type Config struct {
 	EscalateBypassBudget bool    `json:"escalate_bypass_budget" mapstructure:"escalate_bypass_budget"`
 	BudgetScope          string  `json:"budget_scope" mapstructure:"budget_scope"`
 	KeepParent           bool    `json:"keep_parent" mapstructure:"keep_parent"`
-	Unbounded            bool    `json:"unbounded" mapstructure:"unbounded"`
-	CalibSource          string  `json:"calib_source" mapstructure:"calib_source"`
-	FreezeTrigger        string  `json:"freeze_trigger" mapstructure:"freeze_trigger"`
-	FreezeRateMult       float64 `json:"freeze_rate_mult" mapstructure:"freeze_rate_mult"`
-	FreezeRateFloor      float64 `json:"freeze_rate_floor" mapstructure:"freeze_rate_floor"`
-	FreezeEwma           float64 `json:"freeze_ewma" mapstructure:"freeze_ewma"`
-	ColdPrior            string  `json:"cold_prior" mapstructure:"cold_prior"`
-	RootPolicy           string  `json:"root_policy" mapstructure:"root_policy"`
-	RootFlagOn           string  `json:"root_flag_on" mapstructure:"root_flag_on"`
-	RecordCost           float64 `json:"record_cost" mapstructure:"record_cost"`
-	OutlierCredit        string  `json:"outlier_credit" mapstructure:"outlier_credit"`
-	InitialBudget        float64 `json:"initial_budget" mapstructure:"initial_budget"`
-	InitialPlanP         float64 `json:"initial_plan_p" mapstructure:"initial_plan_p"`
-	PoolFactor           float64 `json:"pool_factor" mapstructure:"pool_factor"`
-	BMin                 float64 `json:"b_min" mapstructure:"b_min"`
-	BMax                 float64 `json:"b_max" mapstructure:"b_max"`
-	RateEwma             float64 `json:"rate_ewma" mapstructure:"rate_ewma"`
-	OrdinaryFloor        float64 `json:"ordinary_floor" mapstructure:"ordinary_floor"`
+	// KeepParentAnchor: with keep_parent, a kept outlier also forces its checkpoint anchor (the caller's server span) when its
+	// parent is a client span (the replay: Span.AnchorSpanID; the agent forces the anchor itself from the _br attribute).
+	KeepParentAnchor bool `json:"keep_parent_anchor" mapstructure:"keep_parent_anchor"`
+	Unbounded        bool `json:"unbounded" mapstructure:"unbounded"`
+	// FilterOn: the in-service filter is deployed: a rise of a service's ordinary plan rate takes effect one period after it is
+	// published (the filter, one table stale, then never drops a span the agent keeps); cuts and the outlier allowances apply at once.
+	FilterOn        bool    `json:"filter_on" mapstructure:"filter_on"`
+	CalibSource     string  `json:"calib_source" mapstructure:"calib_source"`
+	FreezeTrigger   string  `json:"freeze_trigger" mapstructure:"freeze_trigger"`
+	FreezeRateMult  float64 `json:"freeze_rate_mult" mapstructure:"freeze_rate_mult"`
+	FreezeRateFloor float64 `json:"freeze_rate_floor" mapstructure:"freeze_rate_floor"`
+	FreezeEwma      float64 `json:"freeze_ewma" mapstructure:"freeze_ewma"`
+	ColdPrior       string  `json:"cold_prior" mapstructure:"cold_prior"`
+	RootPolicy      string  `json:"root_policy" mapstructure:"root_policy"`
+	RootFlagOn      string  `json:"root_flag_on" mapstructure:"root_flag_on"`
+	RecordCost      float64 `json:"record_cost" mapstructure:"record_cost"`
+	OutlierCredit   string  `json:"outlier_credit" mapstructure:"outlier_credit"`
+	InitialBudget   float64 `json:"initial_budget" mapstructure:"initial_budget"`
+	InitialPlanP    float64 `json:"initial_plan_p" mapstructure:"initial_plan_p"`
+	PoolFactor      float64 `json:"pool_factor" mapstructure:"pool_factor"`
+	BMin            float64 `json:"b_min" mapstructure:"b_min"`
+	BMax            float64 `json:"b_max" mapstructure:"b_max"`
+	RateEwma        float64 `json:"rate_ewma" mapstructure:"rate_ewma"`
+	OrdinaryFloor   float64 `json:"ordinary_floor" mapstructure:"ordinary_floor"`
 	// OutlierMargin m: a span is an outlier only when its duration exceeds (1 + m) T_i (or its
 	// status is an error); spans between T_i and (1 + m) T_i are ordinary.  Stage 2c default 0.1.
 	OutlierMargin float64 `json:"outlier_margin" mapstructure:"outlier_margin"`
@@ -116,7 +122,7 @@ func DefaultConfig() Config {
 		CalibWindow: 2, TableSmooth: 6, MinClassSamples: 20, UseClass: true, Plan: "uniform", PlanFill: 0.5, Escalation: "none",
 		BudgetScope: "shared", CalibSource: "kept", FreezeTrigger: "rate", FreezeRateMult: 2.0, FreezeRateFloor: 0.01,
 		FreezeEwma: 0.3, FreezeRelease: 3, ColdPrior: "none", RootPolicy: "pin", RootFlagOn: "outlier", RecordCost: 0.1,
-		OutlierCredit: "none", InitialBudget: 3.0, InitialPlanP: 0.15, PoolFactor: 1.0, BMin: 0.05, BMax: 64.0,
+		OutlierCredit: "none", InitialBudget: 3.0, InitialPlanP: 0.15, PoolFactor: 1.0, BMin: 0.05, BMax: 64.0, KeepParentAnchor: true,
 		RateEwma: 0.5, OrdinaryFloor: 0.05, OutlierMargin: 0.1,
 		OutlierTrigger: "own", OwnMargin: 0.1, OwnMeasure: "handler", PlanCoin: "span", NNeedDecay: 0,
 		BudgetSplit: "pool", Borrow: "none", BorrowFloor: 20, BorrowPeriods: 2, OverdraftLimit: "none", LendKeep: "frac",

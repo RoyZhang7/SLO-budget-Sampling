@@ -90,7 +90,8 @@ def cmd_dump(a) -> int:
         stages = obj.get("stages", obj)
     for sc in a.scenario:
         for sd in a.seeds:
-            ev, de = dump_replay(sc, sd, a.volume_frac, Path(a.out), a.arm, _parse_overrides(a.set), stages=stages, waits=a.waits)
+            ev, de = dump_replay(sc, sd, a.volume_frac, Path(a.out), a.arm, _parse_overrides(a.set), stages=stages, waits=a.waits,
+                                 client_spans=a.client_spans)
             print(f"{sc} seed {sd}: {ev.name} {ev.stat().st_size // 1024} KB, {de.name} {de.stat().st_size // 1024} KB")
     return 0
 
@@ -148,6 +149,7 @@ def main(argv=None) -> int:
     d.add_argument("--set", nargs="*", metavar="KEY=VALUE", help="BudgetConfig overrides")
     d.add_argument("--stages", metavar="FILE", help="call graph file whose \"stages\" the corpora's graphs get (sequential stages per service)")
     d.add_argument("--waits", action="store_true", help="give the spans a wait from the request's arrival to their start (own_measure=within_service reads it)")
+    d.add_argument("--client-spans", action="store_true", help="a CLIENT span per call in the caller (the callee's parent, as the deployed tracer emits it), decided as the agent decides them")
     d.add_argument("--out", default="dumps")
     d.set_defaults(func=cmd_dump)
 

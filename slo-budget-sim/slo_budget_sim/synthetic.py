@@ -172,6 +172,7 @@ class ScenarioConfig:
     fault_kind: str = "none"
     medians_ms: dict[str, float] = field(default_factory=lambda: dict(MEDIAN_MS))
     workload: str = "fitted"                    # workload variant the timings come from
+    client_spans: bool = False                  # a CLIENT span per call in the caller, the callee's parent (as the deployed tracer emits)
     dists: dict[str, dict] = field(default_factory=dict)    # service -> own-time `dist` spec (tailfit); lognormal when absent
 
     @property
@@ -287,17 +288,35 @@ def generate(cfg: ScenarioConfig, routes_slo: dict[str, float] | None = None, he
             end_max = start + pre
             for k in kids:
                 t_hop = transit.get(k[0], cfg.transit_ms / 1000.0) * trf.next()
-                c_end = build(k, idx, depth + 1, start + pre + t_hop, trace_id, t_hop, route, cls, fac)
+                c_end = call(k, idx, depth, start + pre, t_hop, trace_id, route, cls, fac)
                 end_max = max(end_max, c_end + t_hop)
             sp.duration = own + (end_max - (start + pre))
         else:
             cur = start + pre
             for k in kids:
                 t_hop = transit.get(k[0], cfg.transit_ms / 1000.0) * trf.next()
-                c_end = build(k, idx, depth + 1, cur + t_hop, trace_id, t_hop, route, cls, fac)
+                c_end = call(k, idx, depth, cur, t_hop, trace_id, route, cls, fac)
                 cur = c_end + t_hop
             sp.duration = own + (cur - (start + pre))
         return start + sp.duration
+
+    def call(node, caller_idx, depth, t_call, t_hop, trace_id, route, cls, fac):
+        """One call from the caller's span: the callee's server span after the hop and, with client_spans, a CLIENT span of
+        the caller from the call to the reply's arrival, the callee's parent (as the deployed tracer emits it).  The server
+        spans and their draws are the same either way.  Returns the callee's end."""
+        nonlocal next_id
+        if not cfg.client_spans:
+            return build(node, caller_idx, depth + 1, t_call + t_hop, trace_id, t_hop, route, cls, fac)
+        caller = spans[caller_idx]
+        cidx = len(spans)
+        csp = Span(cidx, next_id, trace_id, caller_idx, caller.service, caller.host, t_call, 0.0, True, depth + 1, route, cls,
+                   cfg.nbytes + 2 * len(caller.service), 0.0, 0.0, kind="client")
+        next_id += 1
+        spans.append(csp)
+        c_end = build(node, cidx, depth + 2, t_call + t_hop, trace_id, t_hop, route, cls, fac)
+        csp.duration = c_end + t_hop - t_call
+        csp.status_ok = spans[cidx + 1].status_ok        # the callee's server span, built right after it: its error is the call's
+        return c_end
 
     for k in range(N):
         t_arr = float(arrivals[k])

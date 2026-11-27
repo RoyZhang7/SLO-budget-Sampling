@@ -129,6 +129,9 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 	svc := sp.Service
 	own := sh.base[svc] - sh.lent[svc]
 	spent := sh.spent[svc]
+	if sp.DroppedBefore > 0 { // an in-service filter's dropped ordinary spans: seen by the service (the ordinary rate's denominator)
+		sh.seenOrd[svc] += sp.DroppedBefore
+	}
 	outlier, miss := s.outlierTest(sp)
 	if outlier {
 		s.ndet[svc]++
@@ -155,7 +158,7 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 		if d.Keep {
 			sh.spentOut[svc]++
 			if cfg.KeepParent && !sp.IsRoot {
-				s.forced[sp.ParentSpanID] = true
+				s.forceParent(sp)
 			}
 		}
 		return d
@@ -366,7 +369,7 @@ func (s *Sampler) sharePlan(period int) {
 	if cfg.RecordCharge == "common" {
 		off += s.recExp
 	}
-	off += s.cliExp // the client spans kept on the callers' plan rates (an agent's; zero in the replay, whose corpora hold server spans)
+	off += s.cliExp // the client spans kept on the callers' plan rates (ClientPlan: an agent's, or the replay's for a corpus with client spans)
 	if cfg.KeepParent {
 		off += sh.parExp
 	}
@@ -483,6 +486,7 @@ func (s *Sampler) sharePlan(period int) {
 			room[svc] = got[svc]
 		}
 	}
+	newp := map[string]float64{} // the next period's ordinary rates, published once after the loop
 	for _, svc := range svcs {
 		debt := sh.debt[svc]
 		var ordv float64
@@ -525,8 +529,14 @@ func (s *Sampler) sharePlan(period int) {
 		default:
 			sh.cut[svc] = misses[k-1]
 		}
-		s.planP[svc] = math.Min(1.0, ordv/math.Max(1.0, sh.nExp[svc]))
+		newp[svc] = math.Min(1.0, ordv/math.Max(1.0, sh.nExp[svc]))
 	}
+	for svc, p := range s.planPub { // services outside this plan keep their published rate
+		if _, ok := newp[svc]; !ok {
+			newp[svc] = p
+		}
+	}
+	s.publishPlan(newp)
 	// the period's record (tests): this period's allowances, what it kept, the outlier demand, the debt and the bank left
 	sh.lastShare = map[string][10]float64{}
 	sh.lastStats = s.shareStats()
@@ -659,6 +669,53 @@ func (s *Sampler) ClientPlan(sp *Span, req *RequestState) Decision {
 
 // CliExp is the client keeps' expected count per period (off V* before the split under the shares).
 func (s *Sampler) CliExp() float64 { return s.cliExp }
+
+// ClientEnd is the replay's decision for a CLIENT span, as the agent takes it (client_spans plan): under the shares ClientPlan;
+// under the pool the plan branch alone (the agent's planOnly: OnEnd with the table hidden and the status ok), counted as a
+// span of its service and host.  A client span is never a calibration sample (observe), and a keep marks the request kept for
+// its records (the agent's kept notice).
+func (s *Sampler) ClientEnd(sp *Span, req *RequestState) Decision {
+	var d Decision
+	if s.sh.on {
+		d = s.ClientPlan(sp, req)
+	} else {
+		d = s.clientPool(sp, req)
+	}
+	if d.Keep && s.Cfg.Records != "none" {
+		req.KeptN++
+	}
+	return d
+}
+
+func (s *Sampler) clientPool(sp *Span, req *RequestState) Decision {
+	s.rng.deciding(sp.SpanID)
+	s.spansHost[sp.Host] += 1 + sp.DroppedBefore
+	s.svcHost[sp.Service] = sp.Host
+	s.spansSvc.set(sp.Service, s.spansSvcGet(sp.Service)+1+float64(sp.DroppedBefore))
+	if s.Cfg.KeepParent && s.forced[sp.SpanID] {
+		delete(s.forced, sp.SpanID)
+		return s.spend(sp, req, 1.0, "parent")
+	}
+	p, ok := s.planP[sp.Service]
+	if !ok {
+		p = s.Cfg.InitialPlanP
+	}
+	switch s.Cfg.PlanCoin {
+	case "trace_hash":
+		if p <= 0.0 || s.planU(req) >= p {
+			return Decision{false, p, "plan_coin"}
+		}
+	case "hash":
+		if p <= 0.0 || (p < 1.0 && CoinU(sp.SpanID) >= p) {
+			return Decision{false, p, "plan_coin"}
+		}
+	default:
+		if p <= 0.0 || (p < 1.0 && s.rng.Random() >= p) {
+			return Decision{false, p, "plan_coin"}
+		}
+	}
+	return s.spend(sp, req, p, "plan")
+}
 
 // TakeReleases drains the decisions made after a span's end (the replay calls it after every OnEnd).
 func (s *Sampler) TakeReleases() []Release {

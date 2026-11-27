@@ -142,7 +142,7 @@ def load_jaeger(source, period: float = 5.0, routes_slo: dict[str, float] | None
                               -1 if parent is None else parent, service, host,
                               float(sp["startTime"]) / 1e6, float(sp["duration"]) / 1e6,
                               _status_ok(tags), 0, "", "", len(json.dumps(sp, separators=(",", ":"))),
-                              transit, 0.0))
+                              transit, 0.0, kind="client" if str(tags.get("span.kind", "")).lower() == "client" else "server"))
         # resolve parent span ids to indexes, route from the root
         first = len(spans) - len(recs)
         route_by_root = {}

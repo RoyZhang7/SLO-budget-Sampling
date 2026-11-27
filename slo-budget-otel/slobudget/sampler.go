@@ -65,7 +65,9 @@ type Sampler struct {
 	poolFull    map[string]float64
 	pool        map[string]float64
 	poolStart   map[string]float64 // the pool each host started the period with (PoolFull)
-	planP       map[string]float64
+	planP       map[string]float64 // the ordinary rates the decisions use
+	planPub     map[string]float64 // the rates as published (what the in-service filter polls); = planP unless FilterOn
+	planPrev    map[string]float64 // ... as published at the previous period\'s end
 	svcHost     map[string]string
 	frozen      map[string]bool
 	healthyRate map[string]float64
@@ -166,6 +168,7 @@ func NewSampler(cfg Config, graph *CallGraph, routesSLO map[string]float64, host
 	}
 	s.setPools()
 	s.planP = map[string]float64{}
+	s.planPub = map[string]float64{}
 	s.svcHost = map[string]string{}
 	s.frozen = map[string]bool{}
 	s.healthyRate = map[string]float64{}
@@ -184,6 +187,16 @@ func (s *Sampler) Unforce(spanID uint64) { delete(s.forced, spanID) }
 
 // IsForced reports whether a span id is forced.
 func (s *Sampler) IsForced(spanID uint64) bool { return s.forced[spanID] }
+
+// forceParent is keep_parent: the kept outlier's parent (the caller's client span when the corpus has them) and, with
+// keep_parent_anchor, its checkpoint anchor (the caller's server span), as the agent forces them.  An agent's spans carry no
+// AnchorSpanID: it forces the anchor itself from the _br attribute.
+func (s *Sampler) forceParent(sp *Span) {
+	s.forced[sp.ParentSpanID] = true
+	if s.Cfg.KeepParentAnchor && sp.AnchorSpanID != 0 && sp.AnchorSpanID != sp.ParentSpanID {
+		s.forced[sp.AnchorSpanID] = true
+	}
+}
 
 // ForceKeep keeps a span the sampler already dropped because a force for it came late (keep_parent, the agent's grace
 // window): the forced spend at p = 1 with the reason parent_late; the span was counted as seen when it was decided.
@@ -246,6 +259,9 @@ func (s *Sampler) CountDropped(service, host string, n int) {
 	s.spansSvc.set(service, s.spansSvcGet(service)+float64(n))
 	s.spansHost[host] += n
 	s.svcHost[service] = host
+	if s.sh.on { // ... and by its share's ordinary count (they are ordinary spans by construction)
+		s.sh.seenOrd[service] += n
+	}
 }
 
 // OnRootStart is on_root_start: issue the integer budget (stochastic rounding of B).
@@ -291,6 +307,9 @@ func (s *Sampler) observe(sp *Span, p float64, reason string) {
 		return
 	}
 	if s.Cfg.CalibSource == "plan" && reason != "plan" && reason != "root" {
+		return
+	}
+	if sp.IsClient { // the caller's view of a call: the central calibrates server spans only
 		return
 	}
 	s.Cal.Observe(sp, p)
@@ -440,7 +459,7 @@ func (s *Sampler) decideSpan(sp *Span, req *RequestState) Decision {
 		}
 		d := s.spend(sp, req, p, "outlier")
 		if d.Keep && s.Cfg.KeepParent && !sp.IsRoot {
-			s.forced[sp.ParentSpanID] = true
+			s.forceParent(sp)
 		}
 		return d
 	}
@@ -528,6 +547,7 @@ func (s *Sampler) freezeSet() map[string]bool {
 // OnPeriodEnd is on_period_end: calibration, refill, pools, plan.
 func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 	cfg, vStar := s.Cfg, s.VStar
+	s.planPrev = s.planPub // the rates published at the previous period's end (the rise rule's reference; replan and sharePlan both publish here)
 	if s.calibrated {
 		if cfg.TableMode == "rate" { // the services' arrival rates: spans per second this period, count records included
 			rates := map[string]float64{}
@@ -663,10 +683,11 @@ func (s *Sampler) replan(vStar float64) {
 	switch cfg.Plan {
 	case "uniform":
 		p := math.Min(1.0, target/total)
-		s.planP = map[string]float64{}
+		newp := map[string]float64{}
 		for _, svc := range s.nExp.keys {
-			s.planP[svc] = p
+			newp[svc] = p
 		}
+		s.publishPlan(newp)
 	case "sqrt":
 		w := map[string]float64{}
 		ws := make([]float64, 0, len(s.nExp.keys))
@@ -675,11 +696,12 @@ func (s *Sampler) replan(vStar float64) {
 			ws = append(ws, w[svc])
 		}
 		wsum := PySum(ws)
-		s.planP = map[string]float64{}
+		newp := map[string]float64{}
 		for _, svc := range s.nExp.keys {
 			n := s.nExp.vals[svc]
-			s.planP[svc] = math.Min(1.0, (target*w[svc]/wsum)/math.Max(1.0, n))
+			newp[svc] = math.Min(1.0, (target*w[svc]/wsum)/math.Max(1.0, n))
 		}
+		s.publishPlan(newp)
 	}
 }
 
@@ -691,6 +713,29 @@ func (s *Sampler) Frozen() []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// publishPlan is _publish_plan: the next period's ordinary rates, published for the in-service filter's poll (planPub) and in
+// force for the decisions (planP).  With FilterOn a service's rise takes effect one period after its publication, so that the
+// filter, at most one table stale, has a rate at least the one the agent decides at; a cut applies at once.
+func (s *Sampler) publishPlan(newp map[string]float64) {
+	eff := make(map[string]float64, len(newp))
+	for svc, p := range newp {
+		if prev, ok := s.planPrev[svc]; ok && s.Cfg.FilterOn {
+			eff[svc] = math.Min(p, prev)
+		} else {
+			eff[svc] = p
+		}
+	}
+	s.planP, s.planPub = eff, newp
+}
+
+// PlanPub is the service's ordinary rate as published (what the in-service filter polls).
+func (s *Sampler) PlanPub(svc string) float64 {
+	if p, ok := s.planPub[svc]; ok {
+		return p
+	}
+	return s.Cfg.InitialPlanP
 }
 
 // PlanP returns the ordinary-span rate in force for a service.
