@@ -98,6 +98,10 @@ def sampler_overrides(arm: str) -> str:
         # 2026-11-27: 174 B per record in the agent's batches (TestRecordBatchesShareTheResource) over 574 B per kept span at the gate
         # in validation run 1 = 0.304)
         lines += [f"ckpt_record_cost: {RECORD_COST:g}"]
+    # the in-service filter deployed (FILTER_ON=1: the smoke run and config G, an image after 0284791): a rise of a service's
+    # ordinary plan rate takes effect one period after it is published, cuts at once; the filter's dropped spans count as seen
+    if os.environ.get("FILTER_ON") == "1":
+        lines += ["filter_on: true"]
     return "".join(ln + "\n" for ln in lines)
 
 

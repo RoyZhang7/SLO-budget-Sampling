@@ -93,6 +93,7 @@ case "$CFG" in
     G) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER=on SLO_ARRIVAL_PIN=$ARRIVAL_PIN" ;;   # E with the in-service filter (the services' image must have it and the bpf mount)
     *) echo "config A, B, C, D, E, F or G"; exit 2 ;;
 esac
+[ "$CFG" = G ] && export FILTER_ON=1   # the collector's sampler runs with the filter deployed (render.py: filter_on, a rise of a published rate takes effect a period late)
 log "overhead run $CFG rate=$RATE rep=$REP env=[$ENVS] image=$IMG"
 [ "$(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$STOCK_COLLECTOR_IMAGE" ] \
     || fail "the stock collector is not in place"
