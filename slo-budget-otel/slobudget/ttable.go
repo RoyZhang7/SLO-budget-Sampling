@@ -65,6 +65,26 @@ func (m *orderedMap) set(k string, v float64) {
 	m.vals[k] = v
 }
 
+// clone copies the map, keys in the same order (Python's dict(L)).
+func (m *orderedMap) clone() *orderedMap {
+	n := &orderedMap{keys: append([]string(nil), m.keys...), vals: make(map[string]float64, len(m.vals))}
+	for k, v := range m.vals {
+		n.vals[k] = v
+	}
+	return n
+}
+
+// without copies the map but for one key, the others in their order.
+func (m *orderedMap) without(k string) *orderedMap {
+	n := newOrderedMap()
+	for _, key := range m.keys {
+		if key != k {
+			n.set(key, m.vals[key])
+		}
+	}
+	return n
+}
+
 func (m *orderedMap) get(k string) (float64, bool) { v, ok := m.vals[k]; return v, ok }
 func (m *orderedMap) has(k string) bool            { _, ok := m.vals[k]; return ok }
 func (m *orderedMap) len() int                     { return len(m.keys) }
@@ -299,6 +319,10 @@ type Calibrator struct {
 	O     map[TableKey]float64
 	// Freeze holds the services whose previous L, O are reused at the next rebuild.
 	Freeze map[string]bool
+	// KeepFrozenSamples (freeze_release_ratio, 2026-11-29): the frozen services' samples stay in the window and FreshB holds,
+	// per frozen service, the b the split would give it from its fresh samples with the other frozen services held.
+	KeepFrozenSamples bool
+	FreshB            map[TableKey]float64
 	// UseOwn feeds the observed own-time quantiles O into the split (the simulator's
 	// default); false derives own time from the inclusive quantiles (L minus the
 	// callees' L), for stacks where the stamped own time is unreliable.
@@ -461,7 +485,7 @@ func (c *Calibrator) EndPeriod(frozen map[string]bool) {
 			c.Freeze[s] = true
 		}
 	}
-	if len(c.Freeze) > 0 {
+	if len(c.Freeze) > 0 && !c.KeepFrozenSamples {
 		for k := range c.cur {
 			if c.Freeze[k.Service] {
 				delete(c.cur, k)
@@ -512,6 +536,7 @@ func (c *Calibrator) rebuild(merged map[TableKey]*samples) {
 	}
 	table, btab, Ltab, Otab := map[TableKey]float64{}, map[TableKey]float64{}, map[TableKey]float64{}, map[TableKey]float64{}
 	heldKeys := map[TableKey]bool{} // the keys of frozen services that kept their b: published as held, not smoothed
+	fresh := map[TableKey]float64{}
 	empty := &samples{}
 	for rc := range keys {
 		route, cls := rc[0], rc[1]
@@ -524,8 +549,29 @@ func (c *Calibrator) rebuild(merged map[TableKey]*samples) {
 		}
 		L, O := newOrderedMap(), newOrderedMap()
 		heldT, heldB := newOrderedMap(), newOrderedMap()
+		freshL, freshO := newOrderedMap(), newOrderedMap()
 		for _, svc := range c.Graph.Services(route) {
 			if c.Freeze[svc] {
+				if c.KeepFrozenSamples { // what the threshold would be from the fresh samples (freeze_release_ratio)
+					fs := empty
+					if cls != "*" {
+						if m := merged[TableKey{route, cls, svc}]; m != nil {
+							fs = m
+						}
+						if len(fs.d) < c.MinClassSamples {
+							fs = empty
+							if p := pooled[[2]string{route, svc}]; p != nil {
+								fs = p
+							}
+						}
+					} else if p := pooled[[2]string{route, svc}]; p != nil {
+						fs = p
+					}
+					if len(fs.d) >= MinSamples {
+						freshL.set(svc, WeightedQuantile(fs.d, fs.w, c.Q))
+						freshO.set(svc, WeightedQuantile(fs.o, fs.w, c.Q))
+					}
+				}
 				// frozen source: the service keeps its L, O (the split's shares) and its T itself
 				// (Stage 2c: the renormalisation runs over the unfrozen services only)
 				pL, okL := c.L[TableKey{route, cls, svc}]
@@ -601,6 +647,19 @@ func (c *Calibrator) rebuild(merged map[TableKey]*samples) {
 			Oused = nil
 		}
 		Tsplit, bsplit := SplitBudgets(slo, L, c.Graph, route, Oused, heldT, heldB)
+		for _, svc := range freshL.keys { // the frozen service's fresh threshold: the split with it unfrozen, the others held
+			L2, O2 := L.clone(), O.clone()
+			L2.set(svc, freshL.vals[svc])
+			O2.set(svc, freshO.vals[svc])
+			O2used := O2
+			if !c.UseOwn {
+				O2used = nil
+			}
+			_, b2 := SplitBudgets(slo, L2, c.Graph, route, O2used, heldT.without(svc), heldB.without(svc))
+			if v, ok := b2.get(svc); ok {
+				fresh[TableKey{route, cls, svc}] = v
+			}
+		}
 		for _, svc := range heldB.keys { // the keys of frozen services that kept their b
 			heldKeys[TableKey{route, cls, svc}] = true
 		}
@@ -636,10 +695,31 @@ func (c *Calibrator) rebuild(merged map[TableKey]*samples) {
 		}
 	}
 	c.Table, c.B, c.L, c.O = table, bpub, Ltab, Otab
+	c.FreshB = fresh
 	for k := range table {
 		c.Calibrated[[2]string{k.Route, k.Service}] = true
 	}
 	c.Version++
+}
+
+// FreshRatio is Calibrator.fresh_ratio (freeze_release_ratio): the frozen service's fresh
+// threshold over its published one, the route-level entry, the largest over its routes; ok is
+// false when no fresh estimate exists.
+func (c *Calibrator) FreshRatio(service string) (float64, bool) {
+	best, ok := 0.0, false
+	for k, fb := range c.FreshB {
+		if k.Service != service || k.Class != "*" {
+			continue
+		}
+		hb, has := c.B[k]
+		if !has || hb <= 0 {
+			continue
+		}
+		if r := fb / hb; !ok || r > best {
+			best, ok = r, true
+		}
+	}
+	return best, ok
 }
 
 // Lookup is Calibrator.lookup: the class entry, else the route entry, else

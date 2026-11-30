@@ -17,16 +17,19 @@ import argparse
 import datetime
 import json
 import re
+import os
 import subprocess
 import sys
 import time
 
-NOT_GRPC = ("wrk2api-", "tracepressure-")
+# the application (apps/<APP>.env, 2026-11-29): the service pods without a listener on the gRPC port, the collector DaemonSet, the suffix
+NOT_GRPC = tuple(x for x in os.environ.get("NOT_GRPC_PREFIXES", "wrk2api-,tracepressure-").split(",") if x)
+SUFFIX = os.environ.get("SUFFIX", "pb-es-ctr")
 FRESH_S = 15
 HIT = 0.95
 ENOUGH = 200                    # lookups to judge by: the newest periods that have as many (a load's last one can hold a few only)
 MISSES = ("no_table", "empty", "not_stored", "overwritten", "torn", "late")
-AGENT, TEE = "otelcol-pb-es-ctr", "tee"     # a campaign run's collector pod has the tee in front of the agent
+AGENT, TEE = os.environ.get("AGENT_DS", "otelcol-pb-es-ctr"), "tee"     # a campaign run's collector pod has the tee in front of the agent
 
 
 def kubectl(*args: str) -> str:
@@ -51,7 +54,7 @@ def pods_of(doc: dict) -> list[dict]:
 def expected(pods: list[dict]) -> dict[str, int]:
     out: dict[str, int] = {}
     for p in pods:
-        if "-service-pb-es-ctr" in p["name"] and not p["name"].startswith(NOT_GRPC):
+        if f"-service-{SUFFIX}" in p["name"] and not p["name"].startswith(NOT_GRPC):
             out[p["node"]] = out.get(p["node"], 0) + 1
     return out
 

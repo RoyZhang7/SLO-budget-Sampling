@@ -33,9 +33,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import arrival_stats  # noqa: E402
 
 CONFIGS = {"A": "tracing off", "B": "SDK head sampling 12 %", "C": "record everything, our agent at 12 %",
-           "D": "C with the Path Bridge off", "E": "C with the eBPF arrival program attached", "F": "record everything, tail sampling at 12 %",
-           "G": "E with the in-service filter on"}
-DIFFS = (("C", "B"), ("E", "C"), ("C", "F"), ("G", "E"), ("G", "B"))      # what our agent costs over head sampling, the stamp over the agent, our agent over tail sampling, the filter over E and over head sampling
+           "D": "C with the Path Bridge off", "E": "ours, final design: C with the arrival stamp, D = 4", "F": "record everything, stock tail sampling at 12 %",
+           "G": "ours with the in-service filter on (E + SLO_FILTER=on)"}
+# what our agent costs over head sampling, the stamp over the agent, our agent over tail sampling, the filter over E and over head
+# sampling; then ours (E, and G with the filter) minus tail and minus head, the paper's two differences
+DIFFS = (("C", "B"), ("E", "C"), ("C", "F"), ("G", "E"), ("G", "B"), ("E", "F"), ("E", "B"), ("G", "F"))
+MEM_GROUPS = ("agent", "central", "backend", "app")
 APP_NODES = ("node-1", "node-2", "node-3")
 SHARE_KEYS = ("kept_share", "kept_target", "filter_exported", "filter_roots", "filter_plan", "filter_outliers", "filter_other")
 
@@ -89,6 +92,36 @@ def cpu_by_group(rd: str) -> tuple[dict, float]:
     if len(rates) == len(APP_NODES):
         out["node_cores"] = sum(rates)
     return out, secs
+
+
+def mem_by_group(rd: str, t0: float, t1: float) -> dict:
+    """Mean and peak working set (MB) of each group over the memory samples inside the load (mem_sampler.py's mem-samples.jsonl,
+    every 15 s; a sample's figure for a group is the sum of its containers' workingSetBytes).  nan without samples."""
+    p = os.path.join(rd, "mem-samples.jsonl")
+    series: dict[str, list[float]] = {g: [] for g in MEM_GROUPS}
+    n = 0
+    if os.path.exists(p):
+        for ln in open(p, errors="replace"):
+            try:
+                s = json.loads(ln)
+            except ValueError:
+                continue
+            if not (t0 <= s.get("t", 0) <= t1):
+                continue
+            n += 1
+            tot = {g: 0.0 for g in MEM_GROUPS}
+            for k, v in (s.get("containers") or {}).items():
+                g = group(k)
+                if g in tot and v.get("ws") is not None:
+                    tot[g] += v["ws"] / 1e6
+            for g in MEM_GROUPS:
+                series[g].append(tot[g])
+    out = {"mem_samples": n}
+    for g in MEM_GROUPS:
+        xs = series[g]
+        out[f"{g}_mem_mean"] = st.mean(xs) if xs else float("nan")
+        out[f"{g}_mem_peak"] = max(xs) if xs else float("nan")
+    return out
 
 
 SPANS_PER_REQUEST = 23
@@ -239,7 +272,7 @@ def load(root: str) -> list[dict]:
                      "backend_cores": cpu.get("backend", 0.0) / secs, "arrivald_cores": cpu.get("arrivald", 0.0) / secs,
                      "node_cores": cpu.get("node_cores", float("nan")),
                      "kept_share": kept_share(rd, m), "arrival_share": arrival_share(rd), "ghz": frequency(rd, m["t0"], m["t1"]),
-                     **dict(zip(("program_cores", "program_ns"), program(rd, m["t0"], m["t1"])))})
+                     **dict(zip(("program_cores", "program_ns"), program(rd, m["t0"], m["t1"]))), **mem_by_group(rd, m["t0"], m["t1"])})
         # CPU in cycles: the time times the effective frequency of the load (nan without frequency samples); ms x GHz = Mcycles
         rows[-1]["app_mcycles_per_req"] = rows[-1]["app_ms_per_req"] * rows[-1]["ghz"]
         rows[-1]["stores_mcycles_per_req"] = rows[-1]["stores_ms_per_req"] * rows[-1]["ghz"]
@@ -268,7 +301,11 @@ def main() -> int:
     invalid, rows = [r for r in rows if r.get("invalid")], [r for r in rows if not r.get("invalid")]
     cols = [("p50 ms", "p50"), ("p99 ms", "p99"), ("req/s", "rps"), ("app CPU ms/request", "app_ms_per_req"), ("app CPU Mcycles/request", "app_mcycles_per_req"),
             ("stores CPU ms/request", "stores_ms_per_req"), ("stores CPU Mcycles/request", "stores_mcycles_per_req"), ("agent cores", "agent_cores"),
-            ("arrivald cores", "arrivald_cores"), ("central cores", "central_cores"), ("Jaeger + ES cores", "backend_cores"), ("app nodes, all cores", "node_cores"),
+            ("arrivald cores", "arrivald_cores"), ("central / tail collector cores", "central_cores"), ("Jaeger + ES cores", "backend_cores"), ("app nodes, all cores", "node_cores"),
+            ("agent memory MB, mean", "agent_mem_mean"), ("agent memory MB, peak", "agent_mem_peak"),
+            ("central / tail collector memory MB, mean", "central_mem_mean"), ("central / tail collector memory MB, peak", "central_mem_peak"),
+            ("Jaeger + ES memory MB, mean", "backend_mem_mean"), ("Jaeger + ES memory MB, peak", "backend_mem_peak"),
+            ("app pods memory MB, mean", "app_mem_mean"), ("app pods memory MB, peak", "app_mem_peak"),
             ("arrival program, cores (E)", "program_cores"), ("ns per packet (E)", "program_ns"),
             ("kept / offered spans (C to G)", "kept_share"), ("kept / target (C to G)", "kept_target"),
             ("exported / spans (G)", "filter_exported"), ("... roots", "filter_roots"), ("... plan-selected", "filter_plan"), ("... outliers + errors", "filter_outliers"),
@@ -295,6 +332,12 @@ def main() -> int:
     nofreq = [f"{r['cfg']}-r{r['rate']}-{r['rep']}" for r in rows if r["ghz"] != r["ghz"]]
     if nofreq:
         lines += ["", "No frequency data (the sampler came later, or a node's file is missing): " + ", ".join(nofreq)]
+    nomem = [f"{r['cfg']}-r{r['rate']}-{r['rep']}" for r in rows if not r.get("mem_samples")]
+    if nomem:
+        lines += ["", "No memory samples inside the load (mem_sampler.py came later, or it failed): " + ", ".join(nomem)]
+    else:
+        lines += ["", "Memory: the working set of the group's containers (kubelet summary API), sampled every 15 s inside the load; mean and peak over the samples; "
+                  + f"{min(r['mem_samples'] for r in rows)}-{max(r['mem_samples'] for r in rows)} samples per run."]
     stamped = []
     for mp in sorted(glob.glob(os.path.join(a.root, "E-r*-*", "meta.json")) + glob.glob(os.path.join(a.root, "G-r*-*", "meta.json"))):
         m = json.load(open(mp))

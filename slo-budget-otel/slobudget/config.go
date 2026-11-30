@@ -85,6 +85,14 @@ type Config struct {
 	// period below the trigger, so a fault whose detection rate dips for a period stays frozen
 	// (Stage 3 default 3; 1 is the Stage 2c rule, released at the first).
 	FreezeRelease int `json:"freeze_release" mapstructure:"freeze_release"`
+	// The freeze changes of 2026-11-29.  FreezeArmPeriods (a): the healthy rate is learned only from periods in which the
+	// service has a threshold, and the rate trigger cannot arm before this many such periods (0: as before).
+	// FreezeReleaseRatio R (b): while a service is frozen its threshold is recomputed from fresh samples (the calibrator keeps
+	// them); within [1/R, R] of the frozen one for FreezeReleasePeriods consecutive periods the service is released and the
+	// fresh table adopted, beyond R it stays frozen (the quiet release does not apply).  0: off.
+	FreezeArmPeriods     int     `json:"freeze_arm_periods" mapstructure:"freeze_arm_periods"`
+	FreezeReleaseRatio   float64 `json:"freeze_release_ratio" mapstructure:"freeze_release_ratio"`
+	FreezeReleasePeriods int     `json:"freeze_release_periods" mapstructure:"freeze_release_periods"`
 	// The change set of 2026-11-27 (shares.go).  BudgetSplit: pool (today: host pools and N_need) | volume (each service's
 	// share of V* follows its span volume) | equal; slo is not ported (its weights read the threshold table in an order Go maps
 	// do not keep).  Borrow: none | across | save | overdraft | across+save | across+overdraft.  BorrowFloor: the ordinary
@@ -121,7 +129,7 @@ func DefaultConfig() Config {
 		NNeed: 15.0, NNeedMode: "fixed", NNeedFrac: 0.2, NMin: 3, PRule: "linear", Alpha: 0.5, CalibQ: 0.95,
 		CalibWindow: 2, TableSmooth: 6, MinClassSamples: 20, UseClass: true, Plan: "uniform", PlanFill: 0.5, Escalation: "none",
 		BudgetScope: "shared", CalibSource: "kept", FreezeTrigger: "rate", FreezeRateMult: 2.0, FreezeRateFloor: 0.01,
-		FreezeEwma: 0.3, FreezeRelease: 3, ColdPrior: "none", RootPolicy: "pin", RootFlagOn: "outlier", RecordCost: 0.1,
+		FreezeEwma: 0.3, FreezeRelease: 3, FreezeReleasePeriods: 6, ColdPrior: "none", RootPolicy: "pin", RootFlagOn: "outlier", RecordCost: 0.1,
 		OutlierCredit: "none", InitialBudget: 3.0, InitialPlanP: 0.15, PoolFactor: 1.0, BMin: 0.05, BMax: 64.0, KeepParentAnchor: true,
 		RateEwma: 0.5, OrdinaryFloor: 0.05, OutlierMargin: 0.1,
 		OutlierTrigger: "own", OwnMargin: 0.1, OwnMeasure: "handler", PlanCoin: "span", NNeedDecay: 0,
@@ -260,6 +268,12 @@ func (c *Config) Validate() error {
 	}
 	if c.FreezeRelease < 1 {
 		return fmt.Errorf("freeze_release must be >= 1")
+	}
+	if c.FreezeArmPeriods < 0 || c.FreezeReleaseRatio < 0 || c.FreezeReleasePeriods < 1 {
+		return fmt.Errorf("freeze_arm_periods >= 0, freeze_release_ratio >= 0, freeze_release_periods >= 1")
+	}
+	if c.FreezeReleaseRatio > 0 && c.FreezeReleaseRatio < 1 {
+		return fmt.Errorf("freeze_release_ratio is a ratio >= 1")
 	}
 	switch c.ColdPrior {
 	case "none", "equal", "file":

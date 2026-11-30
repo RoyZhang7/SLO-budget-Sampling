@@ -15,8 +15,8 @@ ablations (chosen, threshold, keep-parent, and every arm-variant of run_one.sh's
 each truth (Stage 3: single culprit, own time, the culprit's node, duration), (4) the common truth of all arms
 (the runs evaluated with it), (5) on it, the services covered per period of the window and where the kept spans went, (6)
 reconstruction coverage.  The
-Stage 2d series (run ids 2d-*, tools/eval/compare2d.py), invalid-*, smoke-* and pilot-* runs and runs with an
-INVALID file are left out.  Last, one row per run with the arrival stamp: the share of its server spans with a parent whose
+Stage 2d series (run ids 2d-*, tools/eval/compare2d.py), the validation runs (val-*, val2-*), invalid-*, smoke-* and pilot-*
+runs and runs with an INVALID file are left out: only v<volume>-<scenario>-<arm>-s<seed> directories count.  Last, one row per run with the arrival stamp: the share of its server spans with a parent whose
 arrival the program gave (under 97 %: FLAG), the misses by cause, the lowest service, and per node the program's counters and time.
 """
 from __future__ import annotations
@@ -26,11 +26,13 @@ import glob
 import json
 import math
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "overhead"))
 import arrival_stats  # noqa: E402
 
+CAMPAIGN_RUN = re.compile(r"^v\d+-[a-z_]+-[a-z0-9-]+-s\d+$")   # the campaign's run ids (tools/campaign/run_one.sh)
 SCENARIOS = ("steady", "saturated", "noisy_neighbour", "cascade", "bursty", "cold_start", "late_everywhere")
 SCENARIO_LABELS = {"noisy_neighbour": "noisy-neighbour"}
 COMPETITORS = ("chosen", "head", "tail", "reservoir", "canopy", "hindsight", "vaif", "slo-budget+vaif")
@@ -121,7 +123,9 @@ def load(root: str) -> list[dict]:
     out = []
     for p in sorted(glob.glob(os.path.join(root, "*", "summary.json"))):
         name = os.path.basename(os.path.dirname(p))
-        if name.startswith(("2d-", "invalid-", "smoke-", "pilot-")) or os.path.exists(os.path.join(os.path.dirname(p), "INVALID")):
+        # a campaign run is named v<volume>-<scenario>-<arm>-s<seed>; everything else (val-*, val2-*: the validation runs of
+        # a configuration before its campaign; 2d-*, invalid-*, smoke-*, pilot-*) stays out of the rows (user, 2026-11-27)
+        if not CAMPAIGN_RUN.match(name) or os.path.exists(os.path.join(os.path.dirname(p), "INVALID")):
             continue
         with open(p, encoding="utf-8") as f:
             s = json.load(f)
@@ -271,9 +275,10 @@ def main() -> int:
         return 0
     v = f"collection volume target {a.volume:.0%}"
     print("Thresholds pooled over classes (route|any) in every run: the central reads no class attribute (2026-11-27).\n")
-    print(markdown(comp, COLUMNS, f"Competitors, {v}"))
-    print(markdown(abl, COLUMNS, f"Ablations, {v}"))
-    print(markdown(flt, FAULT_COLUMNS, f"Fault window under each truth, {v}"))
+    dur = "outlier share, precision and culprit recall on the duration truth (duration > the oracle T of the route, Stage 3 protocol)"
+    print(markdown(comp, COLUMNS, f"Competitors, {v}; {dur}"))
+    print(markdown(abl, COLUMNS, f"Ablations, {v}; {dur}"))
+    print(markdown(flt, FAULT_COLUMNS, f"Fault window, {v}; precision under each truth (culprit: a culprit span; own: own time > oracle b; node: a service of the culprit's node; duration: duration > oracle T); culprit recall and faulty-span coverage on the duration truth, own recall on the own-time truth"))
     if ws:
         print(markdown(ws, WS_COLUMNS, f"Common truth of all arms: within-service latency on the estimated kernel receive time, {v} (window: the fault, bursty: the burst, steady: the run)"))
     if vol:

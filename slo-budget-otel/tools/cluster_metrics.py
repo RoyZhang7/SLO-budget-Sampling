@@ -26,7 +26,7 @@ NODE2_SERVICES = ("socialgraph", "media", "user", "userid", "wrk2api")   # servi
 
 def norm(name: str) -> str:
     n = name.split(":", 1)[-1]
-    for suf in ("_service_pb_es_proc", "_pb_es_proc", "_proc"):
+    for suf in ("_service_hotel_pb_es_proc", "_hotel_pb_es_proc", "_service_pb_es_proc", "_pb_es_proc", "_proc"):
         if n.endswith(suf):
             n = n[: -len(suf)]
     return n.replace("_", "")

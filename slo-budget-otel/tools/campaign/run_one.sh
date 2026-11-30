@@ -31,6 +31,10 @@ ARM=$1; SCENARIO=$2; VOL=$3; SEED=$4
 : "${STAGE3:=/storage/royno7/stage3}"
 : "${DUR:=600}" ; : "${RPS:=100}" ; : "${WARMUP:=30}" ; : "${TEE:=1}"
 : "${ARRIVAL:=0}" ; : "${ARRIVAL_PIN:=/sys/fs/bpf/slobudget}" ; : "${ARRIVAL_SLOTS:=}" ; : "${VARIANT:=}"
+# the application (2026-11-29): apps/<APP>.env names its resources, routes, SLOs and fault targets; unset = Social Network
+: "${APP:=sn}"
+# shellcheck disable=SC1090
+source "$MOD/tools/campaign/apps/$APP.env"
 : "${CALLGRAPH:=$MOD/deploy/callgraph.json}"
 case "$CALLGRAPH" in /*) ;; *) CALLGRAPH=$MOD/$CALLGRAPH ;; esac
 : "${URL:=${WRK2API_URL:-http://10.10.1.1:22903}}"
@@ -39,6 +43,11 @@ case "$CALLGRAPH" in /*) ;; *) CALLGRAPH=$MOD/$CALLGRAPH ;; esac
 IMG=10.10.1.1:30000/otelcol-slobudget:$IMAGE_TAG
 # shellcheck disable=SC1091
 source "$MOD/tools/campaign/faults.env"
+[ -n "${STOCK_COLLECTOR_IMAGE_APP:-}" ] && STOCK_COLLECTOR_IMAGE=$STOCK_COLLECTOR_IMAGE_APP   # the app's own collector image and shares
+[ -n "${RESERVOIR_SHARES_APP:-}" ] && RESERVOIR_SHARES=$RESERVOIR_SHARES_APP
+if [ "$APP" != sn ]; then   # the values the app env marks MEASURED must be in
+    [ "$SLO_JSON" != "{}" ] && [ "${SPANS_PER_PERIOD%.*}" -gt 0 ] 2>/dev/null || { echo "$APP: SLO_JSON / SPANS_PER_PERIOD not measured yet (apps/$APP.env)"; exit 2; }
+fi
 # the late_everywhere fault from the queue line (2026-11-26, the overshoot runs): LATE_MODE=spin LATE_LEVEL=7 override faults.env;
 # LATE_MODE=burn takes its threads from LATE_LEVEL too and its per-pod CPU quota from LATE_LIMIT (quota_us/period_us, e.g.
 # 62000/10000 = 6.2 CPUs, the calibration's 83.7 % over-SLO setting); fault.json records the mode, the level and the limit
@@ -72,14 +81,14 @@ shadow_stop() {
 }
 restore() {
     shadow_stop
-    kubectl replace -f "$STAGE3/otelcol-ds.stock.yaml" >> "$RD/run.log" 2>&1
-    kubectl rollout status ds/otelcol-pb-es-ctr --timeout=300s >> "$RD/run.log" 2>&1
+    kubectl replace -f "$STOCK_DS_FILE" >> "$RD/run.log" 2>&1
+    kubectl rollout status ds/$AGENT_DS --timeout=300s >> "$RD/run.log" 2>&1
     kubectl delete deploy/slobudget-central svc/slobudget-central cm/slobudget-central-config cm/slobudget-callgraph \
         --ignore-not-found >> "$RD/run.log" 2>&1
     # arrivald takes the program off on SIGTERM; the DaemonSet goes only when its pods are gone (none there: returns at once)
     kubectl delete ds/slobudget-arrival --ignore-not-found --cascade=foreground --wait --timeout=90s >> "$RD/run.log" 2>&1 \
         || log "WARNING: arrivald is not gone: $(kubectl get pods -l app=slobudget-arrival --no-headers 2>&1 | tr '\n' ' ')"
-    log "restored: $(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')"
+    log "restored: $(kubectl get ds $AGENT_DS -o jsonpath='{.spec.template.spec.containers[0].image}')"
 }
 # the collectors' logs, and arrivald's; a kubectl error is not a log: up to three tries
 logs_to() {     # logs_to <file> <kubectl logs arguments>
@@ -88,9 +97,9 @@ logs_to() {     # logs_to <file> <kubectl logs arguments>
 }
 run_logs() {
     logs_to "$RD/central.log" deploy/slobudget-central
-    for p in $(kubectl get pods -l io.kompose.service=otelcol-pb-es-ctr -o jsonpath='{.items[*].metadata.name}'); do
+    for p in $(kubectl get pods -l io.kompose.service=$AGENT_DS -o jsonpath='{.items[*].metadata.name}'); do
         node=$(kubectl get pod "$p" -o jsonpath='{.spec.nodeName}')
-        logs_to "$RD/agent-$node.log" "$p" -c otelcol-pb-es-ctr
+        logs_to "$RD/agent-$node.log" "$p" -c $AGENT_DS
         [ "$TEE" = 1 ] && logs_to "$RD/tee-$node.log" "$p" -c tee
     done
     if [ "$ARRIVAL" = 1 ]; then
@@ -108,7 +117,7 @@ arrival_fail() {
     fail "$*"
 }
 scrape() {   # scrape <label>: every collector's Prometheus endpoint
-    for line in $(kubectl get pods -l io.kompose.service=otelcol-pb-es-ctr -o jsonpath='{range .items[*]}{.spec.nodeName}={.status.podIP}{" "}{end}'); do
+    for line in $(kubectl get pods -l io.kompose.service=$AGENT_DS -o jsonpath='{range .items[*]}{.spec.nodeName}={.status.podIP}{" "}{end}'); do
         node=${line%%=*}; ip=${line#*=}
         curl -s -m 3 "http://$ip:8888/metrics" > "$RD/telemetry/agent-$node-$1.prom"
         [ "$TEE" = 1 ] && curl -s -m 3 "http://$ip:8889/metrics" > "$RD/telemetry/tee-$node-$1.prom"
@@ -118,14 +127,14 @@ scrape() {   # scrape <label>: every collector's Prometheus endpoint
 }
 
 log "run $RUN_ID: arm=$ARM scenario=$SCENARIO volume=$VOL seed=$SEED image=$IMG tee=$TEE"
-[ "$(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$STOCK_COLLECTOR_IMAGE" ] || fail "the stock collector is not in place"
+[ "$(kubectl get ds $AGENT_DS -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$STOCK_COLLECTOR_IMAGE" ] || fail "the stock collector is not in place"
 [ -z "$(kubectl get ds,pods -l app=slobudget-arrival --no-headers 2>/dev/null)" ] || fail "arrivald is still there (an earlier run): kubectl delete ds/slobudget-arrival"
 [ -f "$CALLGRAPH" ] || fail "no call graph $CALLGRAPH"
 BADENV=$(kubectl get deploy,ds -o json | python3 -c "
 import json, sys
 for x in json.load(sys.stdin)['items']:
     n = x['metadata']['name']
-    if '-service-pb-es-ctr' in n and 'tracepressure' not in n:
+    if '-service-$SUFFIX' in n and 'tracepressure' not in n:
         e = {v['name']: v.get('value') for v in x['spec']['template']['spec']['containers'][0].get('env') or []}
         if e.get('BRIDGE_KIND', 'pb') != '${EXPECT_BRIDGE_KIND:-pb}' or 'OTEL_SAMPLE_RATIO' in e or 'SLO_BUDGET_PORT' in e:
             print(n, end=' ')
@@ -138,7 +147,7 @@ fi
 
 # 1. reseed + warm-up (stock collector) ------------------------------------------------
 log "reseed"
-bash "$MOD/tools/reseed.sh" > "$RD/reseed.log" 2>&1 || fail "reseed: $(tail -1 "$RD/reseed.log")"
+bash "$RESEED_SH" > "$RD/reseed.log" 2>&1 || fail "reseed: $(tail -1 "$RD/reseed.log")"
 log "$(tail -1 "$RD/reseed.log")"
 log "warm-up ${WARMUP}s"
 wrk -t2 -c10 -d"${WARMUP}"s -s "$LUA" "$URL" -R"$RPS" > "$RD/wrk-warmup.log" 2>&1
@@ -160,18 +169,18 @@ python3 "$MOD/tools/campaign/render.py" --arm "$ARM" --volume "$VOL" --seed "$SE
     --callgraph "$CALLGRAPH" --shares "$RESERVOIR_SHARES" --tail-wait "$TAIL_WAIT" > "$RD/manifests.yaml" || fail "render"
 kubectl apply -f "$RD/manifests.yaml" >> "$RD/run.log" 2>&1 || fail "apply"
 kubectl rollout status deploy/slobudget-central --timeout=180s >> "$RD/run.log" 2>&1 || fail "central did not come up"
-kubectl rollout status ds/otelcol-pb-es-ctr --timeout=300s >> "$RD/run.log" 2>&1 || fail "agents did not roll"
+kubectl rollout status ds/$AGENT_DS --timeout=300s >> "$RD/run.log" 2>&1 || fail "agents did not roll"
 sleep 15
-NREADY=$(kubectl get pods -l io.kompose.service=otelcol-pb-es-ctr --no-headers | grep -c Running)
+NREADY=$(kubectl get pods -l io.kompose.service=$AGENT_DS --no-headers | grep -c Running)
 [ "$NREADY" = 3 ] || fail "agents running: $NREADY"
 if [ "$ARRIVAL" = 1 ]; then
     kubectl rollout status ds/slobudget-arrival --timeout=120s >> "$RD/run.log" 2>&1 || arrival_fail "arrivald did not come up"
     python3 "$MOD/tools/overhead/arrival_check.py" > "$RD/arrival-check.txt" 2>&1 || arrival_fail "arrival: $(tail -1 "$RD/arrival-check.txt")"
 fi
 # the image digests the pods run (container=imageID per container)
-AGENT_IMAGES=$(kubectl get pods -l io.kompose.service=otelcol-pb-es-ctr -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.imageID}{" "}{end}{end}')
+AGENT_IMAGES=$(kubectl get pods -l io.kompose.service=$AGENT_DS -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.imageID}{" "}{end}{end}')
 CENTRAL_IMAGES=$(kubectl get pods -l app=slobudget-central -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.name}={.imageID}{" "}{end}{end}')
-APP_IMAGEID=$(kubectl get pods -l io.kompose.service=composepost-service-pb-es-ctr -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
+APP_IMAGEID=$(kubectl get pods -l io.kompose.service=$APP_SVC_SAMPLE-service-$SUFFIX -o jsonpath='{.items[0].status.containerStatuses[0].imageID}')
 SHADOW_SHA=""; [ "$TEE" = 1 ] && SHADOW_SHA=$(sha256sum "$SHADOW_BIN" | cut -d' ' -f1)
 log "image digests: agents $AGENT_IMAGES; central $CENTRAL_IMAGES"
 scrape start
@@ -181,10 +190,10 @@ DELTA=$(python3 -c "import random; print(round(random.Random(1000 + $SEED).unifo
 FAULT_TARGET=""; FAULT_AT=0; BURST_AT=0; CULPRIT=None   # a Python literal: pasted into the meta heredoc below
 case "$SCENARIO" in
     steady) ;;
-    saturated) FAULT_TARGET=socialgraph; FAULT_AT=240; CULPRIT='"socialgraph"'; FAULT_MODE=burn ;;
-    cascade) FAULT_TARGET=post-storage; FAULT_AT=240; CULPRIT='"poststorage"'; FAULT_MODE=burn ;;
-    cold_start) FAULT_TARGET=socialgraph; FAULT_AT=120; CULPRIT='"socialgraph"'; FAULT_MODE=burn ;;
-    noisy_neighbour) FAULT_TARGET=socialgraph; FAULT_AT=240; CULPRIT='"socialgraph"'; FAULT_MODE=spin ;;
+    saturated) FAULT_TARGET=$TGT_SATURATED; FAULT_AT=240; CULPRIT="\"$CUL_SATURATED\""; FAULT_MODE=burn ;;
+    cascade) FAULT_TARGET=$TGT_CASCADE; FAULT_AT=240; CULPRIT="\"$CUL_CASCADE\""; FAULT_MODE=burn ;;
+    cold_start) FAULT_TARGET=$TGT_COLD_START; FAULT_AT=120; CULPRIT="\"$CUL_COLD_START\""; FAULT_MODE=burn ;;
+    noisy_neighbour) FAULT_TARGET=$TGT_NOISY; FAULT_AT=240; CULPRIT="\"$CUL_NOISY\""; FAULT_MODE=spin ;;
     late_everywhere) FAULT_TARGET=all; FAULT_AT=240; FAULT_MODE=${LATE_EVERYWHERE_MODE:-spin} ;;
     bursty) BURST_AT=360 ;;
     bursty3) BURST_AT="120 300 480" ;;   # three identical bursts: the same load level recurs (the table indexed by arrival rate)
@@ -258,9 +267,9 @@ run_logs
 if [ "$ARRIVAL" = 1 ]; then
     python3 "$MOD/tools/overhead/arrival_check.py" --traffic --wait 5 >> "$RD/arrival-check.txt" 2>&1 || arrival_fail "arrival, after the load: $(tail -1 "$RD/arrival-check.txt")"
 fi
-RESTARTS=$(kubectl get pods -l io.kompose.service=otelcol-pb-es-ctr -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{" "}{end}')
+RESTARTS=$(kubectl get pods -l io.kompose.service=$AGENT_DS -o jsonpath='{range .items[*]}{.status.containerStatuses[*].restartCount}{" "}{end}')
 PLACEMENT=$(kubectl get pods -o jsonpath='{range .items[*]}{.metadata.labels.io\.kompose\.service}={.spec.nodeName}{" "}{end}')
-APPIMG=$(kubectl get deploy composepost-service-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')
+APPIMG=$(kubectl get deploy $APP_SVC_SAMPLE-service-$SUFFIX -o jsonpath='{.spec.template.spec.containers[0].image}')
 restore
 
 # 5. meta + postprocess ---------------------------------------------------------------------------
@@ -272,7 +281,7 @@ def load(n):
     return json.load(open(p)) if os.path.exists(p) else None
 fault = load("fault.json")
 if fault:
-    fault.update({"kind": "cpu-$FAULT_MODE", "culprit": $CULPRIT, "targets": ["$FAULT_TARGET".replace("post-storage", "poststorage")],
+    fault.update({"kind": "cpu-$FAULT_MODE", "culprit": $CULPRIT, "targets": ["$FAULT_TARGET".replace("-", "")],
                   "limit": "${FAULT_LIMIT:-}" or None, "extra_duty": "${FEXTRA:-}" if "$FAULT_MODE" == "spinf" else None})
 burst = load("burst.json")
 bp = os.path.join(rd, "bursts.jsonl")
@@ -288,7 +297,7 @@ def digests(text):   # "container=docker-pullable://repo@sha256:... ..." -> {con
     return out
 agents = digests("$AGENT_IMAGES")
 central = digests("$CENTRAL_IMAGES")
-col, cen = agents.get("otelcol-pb-es-ctr", []), sum(central.values(), [])
+col, cen = agents.get("$AGENT_DS", []), sum(central.values(), [])
 images = {"collector": "$IMG", "app": "$APPIMG",
           "collector_digest": col[0] if len(col) == 1 else (col or None),       # a list if the agents disagree
           "central_digest": cen[0] if len(cen) == 1 else (cen or None), "agent_containers": agents,
@@ -302,12 +311,13 @@ images.update({"source_commit": src.get("commit"), "source_tree": src.get("tree"
 placement, placement_nodes = {}, {}
 for item in "$PLACEMENT".split():
     lab, _, node = item.partition("=")
-    if lab.endswith("-service-pb-es-ctr"):
-        svc = lab[: -len("-service-pb-es-ctr")].replace("-", "")
+    if lab.endswith("-service-$SUFFIX"):
+        svc = lab[: -len("-service-$SUFFIX")].replace("-", "")
         placement[svc] = node
         placement_nodes.setdefault(svc, set()).add(node)
-meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scenario": "$SCENARIO", "volume_frac": $VOL, "v_star": round($VOL * 11500),
-        "cap": 1.25 * round($VOL * 11500), "seed": $SEED, "slo_ms": {"compose_post": 23.4}, "period_s": 5, "margin": 0.1,
+meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scenario": "$SCENARIO", "volume_frac": $VOL, "v_star": round($VOL * $SPANS_PER_PERIOD),
+        "cap": 1.25 * round($VOL * $SPANS_PER_PERIOD), "seed": $SEED, "slo_ms": json.loads('$SLO_JSON'), "period_s": 5, "margin": 0.1,
+        "app": "$APP", "spans_per_period": $SPANS_PER_PERIOD,
         "t0": $T0, "t1": $T1, "delta_s": $DELTA, "fault": fault, "burst": burst, "bursts": bursts, "placement": placement,
         "threshold_classes": "pooled over classes (route|any): the central reads no class attribute",
         "placement_nodes": {k: sorted(v) for k, v in placement_nodes.items()},
@@ -318,7 +328,13 @@ meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scen
         "callgraph": os.path.basename("$CALLGRAPH"), "arrival_pin": "$ARRIVAL_PIN" if "$ARRIVAL" == "1" else None,
         "sampler_env": {"outlier_trigger": "${OUTLIER_TRIGGER:-}" or None, "own_margin": "${OWN_MARGIN:-}" or None,
                         "own_measure": "${OWN_MEASURE:-}" or None, "server_hold": "${SERVER_HOLD:-}" or None,
-                        "change_set": "${CHANGE_SET:-}" or None, "record_hold": "${RECORD_HOLD:-}" or None}}
+                        "change_set": "${CHANGE_SET:-}" or None, "record_hold": "${RECORD_HOLD:-}" or None,
+                        # the overdraft length D (BORROW_PERIODS, 2026-11-28): recorded only when the queue line sets it, so that
+                        # the runs of a queue line without it keep their meta.json as before
+                        **({"borrow_periods": int("${BORROW_PERIODS:-0}")} if "${BORROW_PERIODS:-}" else {}),
+                        # the freeze fix's knobs (2026-11-29), recorded only when the queue line sets them (the freeze reruns)
+                        **({"freeze_arm_periods": int("${FREEZE_ARM_PERIODS:-0}")} if "${FREEZE_ARM_PERIODS:-}" else {}),
+                        **({"freeze_release_ratio": float("${FREEZE_RELEASE_RATIO:-0}")} if "${FREEZE_RELEASE_RATIO:-}" else {})}}
 json.dump(meta, open(os.path.join(rd, "meta.json"), "w"), indent=1)
 PY
 touch "$RD/collected"

@@ -8,14 +8,20 @@ RD=$1
 cd "$(dirname "$0")/../.."
 MOD=$(pwd)
 : "${STAGE3:=/storage/royno7/stage3}"
-: "${JQ:=http://192.168.134.21:16686}"
+# the application of the run (meta.json; absent = Social Network): its Jaeger service names for the export, its Jaeger query address
+APP=$(python3 -c "import json; print(json.load(open('$RD/meta.json')).get('app') or 'sn')")
+# shellcheck disable=SC1090
+source "$MOD/tools/campaign/apps/$APP.env"
+if [ -z "${JQ:-}" ]; then
+    if [ "$APP" = sn ]; then JQ=http://192.168.134.21:16686; else JQ=http://$(kubectl get svc "$JAEGER_SVC" -o jsonpath='{.spec.clusterIP}'):16686; fi
+fi
 : "${PY:=$HOME/slo-budget-sim/.venv/bin/python3}"
 exec 9> "$STAGE3/postprocess.lock"
 flock 9
 log() { echo "$(date '+%F %T') $*"; }
 log "postprocess $RD"
 rm -f "$RD/postprocess-failed"
-SERVICES=$(for n in wrk2api composepost hometimeline usertimeline post_storage text urlshorten usermention socialgraph uniqueid media user; do printf 'unknown_service:%s_service_pb_es_proc,' $n; done)
+SERVICES=$EXPORT_SERVICES
 T0=$(python3 -c "import json; print(int(json.load(open('$RD/meta.json'))['t0']))")
 T1=$(python3 -c "import json; print(int(json.load(open('$RD/meta.json'))['t1']) + 1)")
 if [ ! -s "$RD/export.json" ] && [ ! -s "$RD/export.json.zst" ]; then

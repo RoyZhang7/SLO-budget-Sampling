@@ -32,7 +32,7 @@ DEFAULT_ROUTE = "compose_post"
 def norm_service(name: str) -> str:
     """`unknown_service:post_storage_service_pb_es_proc` -> `poststorage` (as tools/cluster_metrics.py)."""
     n = name.split(":", 1)[-1]
-    for suf in ("_service_pb_es_proc", "_pb_es_proc", "_proc"):
+    for suf in ("_service_hotel_pb_es_proc", "_hotel_pb_es_proc", "_service_pb_es_proc", "_pb_es_proc", "_proc"):
         if n.endswith(suf):
             n = n[: -len(suf)]
             break

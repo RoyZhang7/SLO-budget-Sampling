@@ -267,6 +267,12 @@ class BudgetConfig:
     freeze_rate_floor: float = 0.01 # the healthy rate is taken as at least this
     freeze_ewma: float = 0.3        # smoothing of the healthy outlier rate (updated while not frozen)
     freeze_release: int = 3         # rate trigger: released at the k-th consecutive period below it (1: Stage 2c)
+    freeze_arm_periods: int = 0     # 2026-11-29 (a): the healthy rate is learned only from periods in which the service has a
+                                    # threshold, and the rate trigger cannot arm before this many such periods (0: as before)
+    freeze_release_ratio: float = 0.0   # 2026-11-29 (b): while frozen, the service's threshold is recomputed from fresh samples; within
+                                    # this ratio of the frozen one for freeze_release_periods periods -> released and adopted; beyond
+                                    # it -> stays frozen (the quiet release does not apply).  0: off
+    freeze_release_periods: int = 6
     cold_prior: str = "none"        # none | equal  (T_i before the first calibrated period, see module docstring)
     outlier_margin: float = 0.1     # duration trigger: outlier only when duration > (1 + m) T_i; Stage 2c default
     outlier_trigger: str = "own"    # own | duration  (Stage 2d: own time against the own-time share; see module docstring)
@@ -331,6 +337,10 @@ class BudgetConfig:
             raise ValueError(f"unknown freeze_trigger {self.freeze_trigger}")
         if self.freeze_release < 1:
             raise ValueError("freeze_release must be >= 1")
+        if self.freeze_arm_periods < 0 or self.freeze_release_ratio < 0 or self.freeze_release_periods < 1:
+            raise ValueError("freeze_arm_periods >= 0, freeze_release_ratio >= 0, freeze_release_periods >= 1")
+        if 0 < self.freeze_release_ratio < 1:
+            raise ValueError("freeze_release_ratio is a ratio >= 1")
         if self.cold_prior not in PRIORS:
             raise ValueError(f"unknown cold_prior {self.cold_prior}; choose from {PRIORS}")
         if self.outlier_margin < 0.0:
@@ -465,6 +475,10 @@ class BudgetSampler(Sampler):
                                                      # off the unbounded arm's plan target)
         self._healthy_rate: dict[str, float] = {}
         self._quiet: dict[str, int] = {}             # frozen services: consecutive periods below the trigger
+        self._thr_periods: dict[str, int] = {}       # freeze_arm_periods: periods in which the service had a threshold
+        self._ratio_within: dict[str, int] = {}      # freeze_release_ratio: consecutive frozen periods with the fresh threshold within R
+        self._ratio_log: list[tuple[int, str, float, bool]] = []   # (period, service, fresh / frozen threshold, released now)
+        self._period_now = 0
         self._period_idx = 0                         # the current period's index (pace of the spend)
         if cfg.budget_split != "pool":
             self._share_init()
@@ -1135,6 +1149,9 @@ class BudgetSampler(Sampler):
         cfg = self.cfg
         out: set[str] = set()
         has_table = bool(self.cal.table)
+        R = cfg.freeze_release_ratio
+        self.cal.keep_frozen_samples = R > 0
+        with_thr = {k[2] for k in self.cal.b}       # the services that have a threshold this period
         for svc, n_sp in self._spans_svc.items():
             n_out = self._ndet.get(svc, 0)
             if cfg.freeze_trigger == "count":
@@ -1146,15 +1163,37 @@ class BudgetSampler(Sampler):
             rate = n_out / n_sp
             base = self._healthy_rate.get(svc)
             excess = rate - base if (cfg.n_need_healthy and base is not None) else rate     # n_need_healthy: beyond the healthy rate
-            if base is not None and n_out >= cfg.n_min and excess >= cfg.freeze_rate_mult * max(base, cfg.freeze_rate_floor):
+            has_thr = svc in with_thr
+            if has_thr:
+                self._thr_periods[svc] = self._thr_periods.get(svc, 0) + 1
+            armed = cfg.freeze_arm_periods <= 0 or self._thr_periods.get(svc, 0) >= cfg.freeze_arm_periods   # (a)
+            frozen = svc in self._frozen
+            ratio = self.cal.fresh_ratio(svc) if (frozen and R > 0) else None
+            if frozen and R > 0:                      # (b): the fresh threshold against the frozen one
+                if ratio is not None and 1.0 / R <= ratio <= R:
+                    self._ratio_within[svc] = self._ratio_within.get(svc, 0) + 1
+                else:
+                    self._ratio_within[svc] = 0
+                if self._ratio_within[svc] >= cfg.freeze_release_periods:
+                    self._ratio_log.append((self._period_now, svc, ratio, True))
+                    self._quiet.pop(svc, None)
+                    self._ratio_within.pop(svc, None)
+                    continue                              # released: the window's fresh samples are adopted at this rebuild
+                if ratio is not None:
+                    self._ratio_log.append((self._period_now, svc, ratio, False))
+            if armed and base is not None and n_out >= cfg.n_min and excess >= cfg.freeze_rate_mult * max(base, cfg.freeze_rate_floor):
                 out.add(svc)
                 self._quiet[svc] = 0
-            elif svc in self._frozen and self._quiet.get(svc, 0) + 1 < cfg.freeze_release:
+            elif frozen and self._quiet.get(svc, 0) + 1 < cfg.freeze_release:
                 self._quiet[svc] = self._quiet.get(svc, 0) + 1     # below the trigger, not yet released
                 out.add(svc)
+            elif frozen and R > 0 and ratio is not None and ratio > R:
+                out.add(svc)                              # (b): beyond R, the fresh samples still say fault: stays frozen
             else:
                 self._quiet.pop(svc, None)
-                self._healthy_rate[svc] = rate if base is None else (1 - cfg.freeze_ewma) * base + cfg.freeze_ewma * rate
+                self._ratio_within.pop(svc, None)
+                if cfg.freeze_arm_periods <= 0 or has_thr:   # (a): learned only from periods with a threshold
+                    self._healthy_rate[svc] = rate if base is None else (1 - cfg.freeze_ewma) * base + cfg.freeze_ewma * rate
         return out
 
     def _track_healthy_rates(self) -> None:
@@ -1173,6 +1212,7 @@ class BudgetSampler(Sampler):
     def on_period_end(self, period: int, collector_volume: float) -> None:
         cfg, v_star = self.cfg, self.ctx.v_star
         self._plan_prev_pub = dict(self._plan_pub)     # the rates published at the previous period's end (the rise rule's reference)
+        self._period_now = period
         if self.calibrated:
             rates = ({s: n / self.ctx.corpus.period for s, n in self._spans_svc.items()} if cfg.table_mode == "rate" else None)
             if cfg.calib_source == "frozen":

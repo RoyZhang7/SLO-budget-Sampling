@@ -512,7 +512,7 @@ func (s *Sampler) RootExp() float64 { return s.sh.rootExp }
 func (s *Sampler) KeptTotal() int   { return s.keptTotal }
 func (s *Sampler) KeptOutlier() int { return s.keptOutlier }
 
-var serviceRe = regexp.MustCompile(`^(?:unknown_service:)?([A-Za-z0-9_-]+?)(?:_service)?(?:_[a-z]+_es)?(?:_proc)?$`)
+var serviceRe = regexp.MustCompile(`^(?:unknown_service:)?([A-Za-z0-9_-]+?)(?:_service)?(?:_(?:[a-z]+_)?(?:pb|cgpb|sb|eb|v|rc|nt|priority|realtime)_es)?(?:_proc)?$`)
 
 // NormalizeService is jaeger.normalize_service: the service name as the
 // simulator spells it (`unknown_service:post_storage_service_pb_es_proc` ->

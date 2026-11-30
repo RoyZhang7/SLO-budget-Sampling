@@ -11,11 +11,15 @@ TAG=${1:-$(cat build/IMAGE_TAG)}
 BIN=$MOD/build/otelcol-slobudget/otelcol-slobudget
 # shellcheck disable=SC1091
 source "$MOD/tools/campaign/faults.env"
+: "${APP:=sn}"
+# shellcheck disable=SC1090
+source "$MOD/tools/campaign/apps/$APP.env"
+[ -n "${STOCK_COLLECTOR_IMAGE_APP:-}" ] && STOCK_COLLECTOR_IMAGE=$STOCK_COLLECTOR_IMAGE_APP
 mkdir -p "$STAGE3/runs" "$STAGE3/tmp"
-img=$(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')
-if [ ! -s "$STAGE3/otelcol-ds.stock.yaml" ]; then
+img=$(kubectl get ds $AGENT_DS -o jsonpath='{.spec.template.spec.containers[0].image}')
+if [ ! -s "$STOCK_DS_FILE" ]; then
     [ "$img" = "$STOCK_COLLECTOR_IMAGE" ] || { echo "the DaemonSet is not the stock one ($img): not saving"; exit 1; }
-    kubectl get ds otelcol-pb-es-ctr -o json | python3 -c '
+    kubectl get ds $AGENT_DS -o json | python3 -c '
 import json, sys
 d = json.load(sys.stdin)
 d.pop("status", None)
@@ -25,11 +29,11 @@ for k in ("uid", "resourceVersion", "creationTimestamp", "generation", "managedF
 ann = m.get("annotations", {})
 for k in ("kubectl.kubernetes.io/last-applied-configuration", "deprecated.daemonset.template.generation"):
     ann.pop(k, None)
-json.dump(d, sys.stdout, indent=1)' > "$STAGE3/otelcol-ds.stock.yaml"
+json.dump(d, sys.stdout, indent=1)' > "$STOCK_DS_FILE"
     echo "saved the stock DaemonSet ($img)"
 fi
-if ! kubectl get svc otelcol-pb-es-ctr -o jsonpath='{.spec.ports[*].port}' | grep -qw 8082; then
-    kubectl patch svc otelcol-pb-es-ctr --type=json -p='[{"op":"add","path":"/spec/ports/-","value":{"name":"slobudget-sdk","port":8082,"protocol":"TCP","targetPort":8082}}]'
+if ! kubectl get svc $AGENT_DS -o jsonpath='{.spec.ports[*].port}' | grep -qw 8082; then
+    kubectl patch svc $AGENT_DS --type=json -p='[{"op":"add","path":"/spec/ports/-","value":{"name":"slobudget-sdk","port":8082,"protocol":"TCP","targetPort":8082}}]'
 fi
 echo "== validate collector configs (image tag $TAG)"
 export NODE_NAME=node-1

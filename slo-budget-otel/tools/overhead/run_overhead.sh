@@ -29,7 +29,7 @@
 # counters and the agents' lookups) -> restore the stock collector, remove arrivald.
 # During the warm-up and the load a reader on every app node samples the CPUs' effective frequency every 5 s
 # (scaling_cur_freq: APERF/MPERF over the interval since the last read) into freq-<node>.txt.
-# Writes $STAGE3/overhead/<cfg>-r<rate>-<rep>/ (meta.json, wrk.log, cpu-start.json, cpu-end.json).
+# Writes $OVD/<cfg>-r<rate>-<rep>/ (meta.json, wrk.log, cpu-start.json, cpu-end.json).
 set -u
 cd "$(dirname "$0")/../.."
 MOD=$(pwd)
@@ -37,6 +37,7 @@ MOD=$(pwd)
 source ~/bridges-env.sh 2>/dev/null || true
 CFG=$1; RATE=$2; REP=$3
 : "${STAGE3:=/storage/royno7/stage3}"; : "${DUR:=300}"; : "${WARMUP:=30}"
+: "${OVD:=$STAGE3/overhead}"      # the runs' directory (OVD=<dir>: a fresh series next to an earlier one)
 : "${URL:=${WRK2API_URL:-http://10.10.1.1:22903}}"
 : "${LUA:=$HOME/blueprint-docc-mod/examples/dsb_sn/scripts/compose-post.lua}"
 : "${IMAGE_TAG:=20261121-224737}"
@@ -45,7 +46,7 @@ CFG=$1; RATE=$2; REP=$3
 IMG=10.10.1.1:30000/otelcol-slobudget:$IMAGE_TAG
 # shellcheck disable=SC1091
 source "$MOD/tools/campaign/faults.env"
-RD=$STAGE3/overhead/$CFG-r$RATE-$REP
+RD=$OVD/$CFG-r$RATE-$REP
 mkdir -p "$RD"
 rm -f "$RD/failed" "$RD/collected"
 log() { echo "$(date '+%F %T') $*" | tee -a "$RD/run.log"; }
@@ -94,6 +95,9 @@ case "$CFG" in
     *) echo "config A, B, C, D, E, F or G"; exit 2 ;;
 esac
 [ "$CFG" = G ] && export FILTER_ON=1   # the collector's sampler runs with the filter deployed (render.py: filter_on, a rise of a published rate takes effect a period late)
+# our arm (C, D, E, G) runs the final design: the change set of 2026-11-27 and the overdraft length D (BORROW_PERIODS, default 4);
+# the tail arm (F) and the stock configs (A, B) read neither
+if [ "$ARM" = chosen ]; then export CHANGE_SET=${CHANGE_SET:-1} BORROW_PERIODS=${BORROW_PERIODS:-4}; fi
 log "overhead run $CFG rate=$RATE rep=$REP env=[$ENVS] image=$IMG"
 [ "$(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')" = "$STOCK_COLLECTOR_IMAGE" ] \
     || fail "the stock collector is not in place"
@@ -194,12 +198,18 @@ fi
 wait $WRK
 [ -z "$BAD" ] || fail "$BAD"
 python3 "$MOD/tools/overhead/cpu_snapshot.py" "$RD/cpu-start.json" || fail "cpu snapshot"
+# memory (working set, RSS) and CPU of every container every 15 s during the load (mem_sampler.py; tables.py: mean and peak)
+rm -f "$RD/mem-stop"
+python3 "$MOD/tools/overhead/mem_sampler.py" "$RD/mem-samples.jsonl" "$RD/mem-stop" --interval "${MEM_INTERVAL:-15}" > "$RD/mem-sampler.log" 2>&1 &
+MEMS=$!
 T0=$(python3 -c "import time; print(round(time.time(), 3))")
 log "load: wrk $LOAD -d${DUR}s -R$RATE"
 # shellcheck disable=SC2086
 RANDOM_SEED=$REP wrk $LOAD -d"${DUR}"s -L -s "$LUA" "$URL" -R"$RATE" > "$RD/wrk.log" 2>&1
 T1=$(python3 -c "import time; print(round(time.time(), 3))")
+touch "$RD/mem-stop"; wait $MEMS 2>/dev/null
 python3 "$MOD/tools/overhead/cpu_snapshot.py" "$RD/cpu-end.json" || fail "cpu snapshot"
+[ "$(wc -l < "$RD/mem-samples.jsonl" 2>/dev/null || echo 0)" -ge 2 ] || log "WARNING: fewer than two memory samples: $(tail -1 "$RD/mem-sampler.log" 2>/dev/null | cut -c1-120)"
 # shellcheck disable=SC2086
 kill $FREQ 2>/dev/null; wait $FREQ 2>/dev/null
 R1=$(restarts)
@@ -234,6 +244,8 @@ except (OSError, ValueError):
 meta = {"config": "$CFG", "rate": $RATE, "rep": $REP, "dur_s": $DUR, "t0": $T0, "t1": $T1, "load": "wrk $LOAD", "app_env": "$APP_ENV".split(),
         "volume_target_spans_per_period": round(0.12 * 11500 * ($RATE / 100)) if "$CFG" in ("C", "D", "E", "G") else None,
         "arrival_pin": "$ARRIVAL_PIN" if "$CFG" in ("E", "G") else None, "callgraph": os.path.basename("$CALLGRAPH") if "$CFG" in ("C", "D", "E", "G") else None,
+        "sampler_env": ({"change_set": "${CHANGE_SET:-}", "borrow_periods": int("${BORROW_PERIODS:-0}" or 0), "filter_on": "${FILTER_ON:-}"} if "$CFG" in ("C", "D", "E", "G") else None),
+        "mem_samples": sum(1 for _ in open(os.path.join(rd, "mem-samples.jsonl"))) if os.path.exists(os.path.join(rd, "mem-samples.jsonl")) else 0,
         "placement": dict(x.split("=", 1) for x in "$PLACEMENT".split() if "=" in x),
         "images": {"collector": "$IMG" if "$CFG" in ("C", "D", "E", "G") else "$STOCK_COLLECTOR_IMAGE", "agent_containers": "$AGENT_IMAGES".split(),
                    "app_digest": "$APP_IMAGEID".rpartition("@")[2] or None,

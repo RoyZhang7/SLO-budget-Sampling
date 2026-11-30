@@ -213,6 +213,9 @@ class Calibrator:
         self.freeze: set[str] = set()      # services whose previous L, O are reused at the next rebuild
         self.within = within               # the samples start at the request's arrival (span.wait), not at the handler's start
         self.version = 0
+        # freeze_release_ratio (2026-11-29): frozen services' samples stay in the window and their fresh threshold is computed
+        self.keep_frozen_samples = False
+        self.fresh_b: dict[tuple[str, str, str], float] = {}   # frozen services: the b the split would give from fresh samples
 
     def observe(self, span: Span, p: float) -> None:
         cls = span.req_class if self.use_class else "*"
@@ -252,7 +255,7 @@ class Calibrator:
             self.freeze = set(frozen)
         if rates:
             self.rates.update({s: r for s, r in rates.items() if r > 0})
-        if self.freeze:
+        if self.freeze and not self.keep_frozen_samples:
             self._cur = {k: v for k, v in self._cur.items() if k[2] not in self.freeze}
         self._buf.append(self._cur)
         self._cur = {}
@@ -277,6 +280,7 @@ class Calibrator:
         keys |= {(r, c) for (r, c, _) in self.L}
         table, btab, Ltab, Otab = {}, {}, {}, {}
         held_keys: set = set()          # the keys of frozen services that kept their b: published as held, not smoothed
+        fresh: dict[tuple[str, str, str], float] = {}
         empty = ([], [], [])
         for route, cls in keys:
             if route not in self.routes_slo or route not in self.graph.root:
@@ -284,8 +288,17 @@ class Calibrator:
             L, O = {}, {}
             held_T: dict[str, float] = {}
             held_b: dict[str, float] = {}
+            fresh_L: dict[str, float] = {}
+            fresh_O: dict[str, float] = {}
             for svc in self.graph.services(route):
                 if svc in self.freeze:
+                    if self.keep_frozen_samples:            # what the threshold would be from the fresh samples (freeze_release_ratio)
+                        fd, fo, fw = merged.get((route, cls, svc), empty) if cls != "*" else pooled.get((route, svc), empty)
+                        if cls != "*" and len(fd) < self.min_class_samples:
+                            fd, fo, fw = pooled.get((route, svc), empty)
+                        if len(fd) >= MIN_SAMPLES:
+                            fresh_L[svc] = weighted_quantile(fd, fw, self.q)
+                            fresh_O[svc] = weighted_quantile(fo, fw, self.q)
                     # frozen source: the service is over N_need, keep what the
                     # last healthy-enough table said instead of chasing the fault:
                     # its L, O (for the split's shares) and its T itself (Stage 2c:
@@ -324,6 +337,13 @@ class Calibrator:
                             L[svc], O[svc] = e
                             self.rate_bucket_used[svc] = used
             Tsplit, bsplit = split_budgets(self.routes_slo[route], L, self.graph, route, O, held_T, held_b)
+            for svc in fresh_L:                           # the frozen service's fresh threshold: the split with it unfrozen
+                L2, O2 = dict(L), dict(O)
+                L2[svc], O2[svc] = fresh_L[svc], fresh_O[svc]
+                _, b2 = split_budgets(self.routes_slo[route], L2, self.graph, route, O2,
+                                      {k: v for k, v in held_T.items() if k != svc}, {k: v for k, v in held_b.items() if k != svc})
+                if svc in b2:
+                    fresh[(route, cls, svc)] = b2[svc]
             for svc, Tv in Tsplit.items():
                 table[(route, cls, svc)] = Tv
                 btab[(route, cls, svc)] = bsplit[svc]
@@ -332,6 +352,7 @@ class Calibrator:
                 Ltab[(route, cls, svc)] = L[svc]
                 Otab[(route, cls, svc)] = O[svc]
         self.table, self.L, self.O = table, Ltab, Otab
+        self.fresh_b = fresh
         self._braw.append(btab)
         del self._braw[:-self.smooth]
         if self.smooth == 1:
@@ -346,6 +367,19 @@ class Calibrator:
                 self.b[key] = sum(vals) / len(vals)
         self.calibrated.update((r, s) for (r, _, s) in table)
         self.version += 1
+
+    def fresh_ratio(self, service: str) -> float | None:
+        """freeze_release_ratio: the frozen service's fresh threshold over its frozen (published) one, the route-level entry,
+        the largest over its routes; None when no fresh estimate exists."""
+        best = None
+        for (route, cls, svc), fb in self.fresh_b.items():
+            if svc != service or cls != "*":
+                continue
+            hb = self.b.get((route, cls, svc))
+            if hb and hb > 0:
+                r = fb / hb
+                best = r if best is None or r > best else best
+        return best
 
     def lookup(self, route: str, cls: str, service: str) -> float | None:
         v = self.table.get((route, cls, service))

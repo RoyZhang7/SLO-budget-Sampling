@@ -226,6 +226,17 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
             per = int(h["period"])
             if per * P >= t0 + P - 1e-6 and (per + 1) * P <= t1 + 1e-6 and int(h.get("cap_dropped", 0)) > 0:
                 cd[per] = cd.get(per, 0) + int(h["cap_dropped"])
+        # the cap's drops by kind (the central counts them from the image after 6268c11; older histories have no such keys)
+        kinds = {k: 0 for k in ("cap_dropped_outliers", "cap_dropped_ordinary", "cap_dropped_clients", "cap_dropped_roots", "records_cap_dropped")}
+        have_kinds = False
+        for h in hist_by.values():
+            per = int(h["period"])
+            if per * P >= t0 + P - 1e-6 and (per + 1) * P <= t1 + 1e-6 and "cap_dropped_outliers" in h:
+                have_kinds = True
+                for k in kinds:
+                    kinds[k] += int(h.get(k, 0))
+        if have_kinds:
+            out["cap_dropped_by_kind"] = kinds
         if gw:
             pre = np.array([max(float(g.get("received", 0)), float(hist_by.get(int(g["period"]), {}).get("received", 0))) for g in gw])
     out["gate_periods"] = int(len(adm))

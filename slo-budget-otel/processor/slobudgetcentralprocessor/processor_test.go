@@ -90,7 +90,7 @@ func TestCentralCalibratesRefillsAndServesTheUpdate(t *testing.T) {
 	for _, host := range []string{"node-1", "node-2"} {
 		st := slobudget.AgentStats{Host: host, Period: per, Requests: 30, SpansHost: 1200,
 			SpansSvc: map[string]float64{"wrk2api": 60, "composepost": 60, "socialgraph": 60, "poststorage": 60},
-			Ndet: map[string]int{}, KeptTotal: 120, KeptOutlier: 0, KeptByReason: map[string]int{"plan": 120}}
+			Ndet:     map[string]int{}, KeptTotal: 120, KeptOutlier: 0, KeptByReason: map[string]int{"plan": 120}}
 		body, _ := json.Marshal(st)
 		resp, err := http.Post("http://"+c.Addr()+"/slobudget/stats", "application/json", bytes.NewReader(body))
 		if err != nil {
@@ -286,5 +286,97 @@ func TestCentralCalibratesFromTheArrival(t *testing.T) {
 	}
 	if L, O := quantiles("within_service"); math.Abs(L-0.0025) > 1e-6 || math.Abs(O-0.00225) > 1e-6 {
 		t.Errorf("within_service: L %v O %v", L, O)
+	}
+}
+
+// one span per batch for the cap test: kind R root, P plan sample, F forced parent, O outlier, C client span, K record
+func oneSpan(kind string, id byte, base time.Time) ptrace.Traces {
+	td := ptrace.NewTraces()
+	rs := td.ResourceSpans().AppendEmpty()
+	rs.Resource().Attributes().PutStr("service.name", "unknown_service:socialgraph_service_pb_es_proc")
+	span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+	span.SetName("socialgraph")
+	var tid pcommon.TraceID
+	tid[15] = 7
+	span.SetTraceID(tid)
+	var sid pcommon.SpanID
+	sid[7] = id
+	span.SetSpanID(sid)
+	if kind != "R" {
+		var pid pcommon.SpanID
+		pid[7] = 99
+		span.SetParentSpanID(pid)
+	}
+	span.SetKind(ptrace.SpanKindServer)
+	if kind == "C" {
+		span.SetKind(ptrace.SpanKindClient)
+	}
+	span.SetStartTimestamp(pcommon.NewTimestampFromTime(base))
+	span.SetEndTimestamp(pcommon.NewTimestampFromTime(base.Add(time.Millisecond)))
+	span.Attributes().PutDouble("sampling.p", 1.0)
+	span.Attributes().PutStr(attrReason, map[string]string{"R": "root", "P": "plan", "F": "parent", "O": "outlier", "C": "plan", "K": "ckpt_record"}[kind])
+	return td
+}
+
+// The cap's drops are counted by kind (user, 2026-11-28).  The counting follows the drop decision: what is admitted stays the
+// first arrivals of the period until the units reach the cap, whatever their kind, and the counts partition the drops.
+func TestCentralCapDropsAreCountedByKindWithoutChangingAdmission(t *testing.T) {
+	cfg := createDefaultConfig().(*Config)
+	cfg.Listen = "127.0.0.1:0"
+	cfg.VStar = 6
+	cfg.CapFactor = 1.0 // cap: 6 units
+	cfg.CountKinds = "all"
+	cfg.StatsLog = false
+	cfg.Sampler.CkptRecordCost = 0.304
+	sink := new(consumertest.TracesSink)
+	c, err := newCentral(processortest.NewNopSettings(typeStr), cfg, sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Now()
+	// arrival order and the running units: R1 P2 C3 O4 (4) K5 K6 (4.608) P7 (5.608) | C8 O9 R10 dropped, K11 admitted (5.912),
+	// F12 C13 O14 dropped
+	order := []string{"R", "P", "C", "O", "K", "K", "P", "C", "O", "R", "K", "F", "C", "O"}
+	for i, k := range order {
+		if err := c.ConsumeTraces(context.Background(), oneSpan(k, byte(i+1), base)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []int
+	for _, td := range sink.AllTraces() {
+		rss := td.ResourceSpans()
+		for i := 0; i < rss.Len(); i++ {
+			sss := rss.At(i).ScopeSpans()
+			for j := 0; j < sss.Len(); j++ {
+				spans := sss.At(j).Spans()
+				for k := 0; k < spans.Len(); k++ {
+					got = append(got, int(spans.At(k).SpanID()[7]))
+				}
+			}
+		}
+	}
+	want := []int{1, 2, 3, 4, 5, 6, 7, 11}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("admitted %v, want the first arrivals up to the cap %v", got, want)
+	}
+	if c.capDrops != 6 || c.dropClients != 2 || c.dropOutliers != 2 || c.dropRoots != 1 || c.dropOrdinary != 1 || c.recDrops != 0 {
+		t.Fatalf("drops %d: clients %d outliers %d roots %d ordinary %d records %d", c.capDrops, c.dropClients, c.dropOutliers, c.dropRoots, c.dropOrdinary, c.recDrops)
+	}
+	if c.dropClients+c.dropOutliers+c.dropRoots+c.dropOrdinary+c.recDrops != c.capDrops {
+		t.Fatalf("the kinds do not partition the drops")
+	}
+	c.closePeriod()
+	sum := c.history[len(c.history)-1]
+	if sum.CapDropped != 6 || sum.DroppedClients != 2 || sum.DroppedOutliers != 2 || sum.DroppedRoots != 1 || sum.DroppedOrdinary != 1 || sum.RecordsDropped != 0 {
+		t.Fatalf("period summary %+v", sum)
+	}
+	if c.dropClients+c.dropOutliers+c.dropRoots+c.dropOrdinary != 0 {
+		t.Fatalf("the counters did not reset with the period")
+	}
+	js, _ := json.Marshal(sum)
+	for _, key := range []string{"cap_dropped_outliers", "cap_dropped_ordinary", "cap_dropped_clients", "cap_dropped_roots", "records_cap_dropped"} {
+		if !bytes.Contains(js, []byte(key)) {
+			t.Fatalf("status history lacks %s", key)
+		}
 	}
 }

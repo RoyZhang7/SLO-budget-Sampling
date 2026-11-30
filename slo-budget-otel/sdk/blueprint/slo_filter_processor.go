@@ -39,7 +39,7 @@ const (
 	sloFilterLogEach = 60 * time.Second
 )
 
-var sloServiceRE = regexp.MustCompile(`^(?:unknown_service:)?([A-Za-z0-9_-]+?)(?:_service)?(?:_[a-z]+_es)?(?:_proc)?$`)
+var sloServiceRE = regexp.MustCompile(`^(?:unknown_service:)?([A-Za-z0-9_-]+?)(?:_service)?(?:_(?:[a-z]+_)?(?:pb|cgpb|sb|eb|v|rc|nt|priority|realtime)_es)?(?:_proc)?$`)
 
 // sloServiceName is the service as the agent names it (slobudget.NormalizeService):
 // unknown_service:post_storage_service_pb_es_proc -> poststorage.

@@ -15,15 +15,16 @@ set -u
 cd "$(dirname "$0")/../.."
 MOD=$(pwd)
 : "${STAGE3:=/storage/royno7/stage3}"; : "${CONFIGS:=A B C D}"
+: "${OVD:=$STAGE3/overhead}"      # the runs' directory (OVD=<dir>: a fresh series next to an earlier one)
 KNEE=$1
 : "${RATES:=100 $KNEE}"       # RATES=<rate>: that rate only (once more, after a wider sweep)
-LOG=$STAGE3/overhead/queue.log
-mkdir -p "$STAGE3/overhead"
+LOG=$OVD/queue.log
+mkdir -p "$OVD"
 log() { echo "$(date '+%F %T') $*" >> "$LOG"; }
 : "${STORES_MAX:=7}"
-[ -f "$STAGE3/overhead/rates.txt" ] && RATES=$(cat "$STAGE3/overhead/rates.txt")
+[ -f "$OVD/rates.txt" ] && RATES=$(cat "$OVD/rates.txt")
 disturbed() {   # repeat $1 at the high rate: writes INVALID into its disturbed runs; exit 0 when there were any, 1 when not, 2 when the check itself failed (a Python error)
-    MOD=$MOD python3 - "$STAGE3/overhead" "$1" "$KNEE" "$STORES_MAX" <<'PY'
+    MOD=$MOD python3 - "$OVD" "$1" "$KNEE" "$STORES_MAX" <<'PY'
 import json, os, sys
 sys.path.insert(0, os.environ["MOD"] + "/tools/overhead")
 import tables
@@ -62,9 +63,9 @@ fi
 case "$CONFIGS" in *E*|*F*)
     [ -n "${IMAGE_TAG:-}" ] || { echo "configs E and F need IMAGE_TAG (the collector image of C and D)"; exit 1; }
     export IMAGE_TAG
-    other=$(python3 - "$STAGE3/overhead" "otelcol-slobudget:$IMAGE_TAG" <<'PY'
+    other=$(python3 - "$OVD" "otelcol-slobudget:$IMAGE_TAG" <<'PY'
 import glob, json, os, sys
-for m in sorted(glob.glob(os.path.join(sys.argv[1], "[CDEF]-r*-*", "meta.json"))):
+for m in sorted(glob.glob(os.path.join(sys.argv[1], "[CDEFG]-r*-*", "meta.json"))):
     if os.path.exists(os.path.join(os.path.dirname(m), "collected")) and not ((json.load(open(m)).get("images") or {}).get("collector") or "").endswith(sys.argv[2]):
         print(os.path.basename(os.path.dirname(m)), end=" ")
 PY
@@ -88,19 +89,19 @@ row=0
 for rep in 1 2 3 4 5; do
     for rate in $RATES; do
         for cfg in $CONFIGS; do
-            rd=$STAGE3/overhead/$cfg-r$rate-$rep
+            rd=$OVD/$cfg-r$rate-$rep
             [ -f "$rd/collected" ] && continue
-            [ -f "$STAGE3/overhead/STOP" ] && { log "overhead/STOP is there"; exit 1; }
+            [ -f "$OVD/STOP" ] && { log "overhead/STOP is there"; exit 1; }
             got=0
             for try in 1 2; do
                 log "start $cfg rate $rate rep $rep (try $try)"
-                if bash "$MOD/tools/overhead/run_overhead.sh" "$cfg" "$rate" "$rep" > "$STAGE3/overhead/last-run.out" 2>&1; then
+                if bash "$MOD/tools/overhead/run_overhead.sh" "$cfg" "$rate" "$rep" > "$OVD/last-run.out" 2>&1; then
                     log "collected $cfg rate $rate rep $rep"; got=1; row=0; break
                 fi
                 row=$((row + 1))
                 sleep "${PAUSE:-60}"
                 log "FAILED $cfg rate $rate rep $rep: $(cat "$rd/failed" 2>/dev/null)"
-                mkdir -p "$STAGE3/overhead/failed" && mv "$rd" "$STAGE3/overhead/failed/$cfg-r$rate-$rep-$(date +%d%H%M%S)"    # a failed try keeps its logs
+                mkdir -p "$OVD/failed" && mv "$rd" "$OVD/failed/$cfg-r$rate-$rep-$(date +%d%H%M%S)"    # a failed try keeps its logs
             done
             [ $got = 1 ] || lost[$cfg]=$((${lost[$cfg]:-0} + 1))
             if [ "${lost[$cfg]:-0}" -ge 2 ] || [ $row -ge 4 ]; then log "stopping: $cfg has lost ${lost[$cfg]:-0} runs, $row tries in a row failed"; exit 1; fi
@@ -110,7 +111,7 @@ for rep in 1 2 3 4 5; do
         why=$(disturbed "$rep" 2>&1); rc=$?
         if [ $rc = 0 ]; then
             RATES=100
-            echo "$RATES" > "$STAGE3/overhead/rates.txt"
+            echo "$RATES" > "$OVD/rates.txt"
             log "repeat $rep disturbed at $KNEE req/s ($why): the remaining repeats run at 100 only"
         elif [ $rc != 1 ]; then
             log "WARNING: the disturbance check failed after repeat $rep: $(echo "$why" | tail -1)"

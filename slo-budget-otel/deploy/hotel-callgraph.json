@@ -1,0 +1,16 @@
+{
+ "root": {"search_handler": "frontend", "recommend_handler": "frontend", "user_handler": "frontend", "reservation_handler": "frontend"},
+ "children": {
+  "search_handler": {"frontend": ["search", "reserv", "profile"], "search": ["geo", "rate"], "geo": [], "rate": [], "reserv": [], "profile": []},
+  "recommend_handler": {"frontend": ["recomd", "profile"], "recomd": [], "profile": []},
+  "user_handler": {"frontend": ["user"], "user": []},
+  "reservation_handler": {"frontend": ["user", "reserv"], "user": [], "reserv": []}
+ },
+ "parallel": {
+  "search_handler": {"frontend": false, "search": false, "geo": false, "rate": false, "reserv": false, "profile": false},
+  "recommend_handler": {"frontend": false, "recomd": false, "profile": false},
+  "user_handler": {"frontend": false, "user": false},
+  "reservation_handler": {"frontend": false, "user": false, "reserv": false}
+ },
+ "_source": "Blueprint examples/dsb_hotel workflow/hotelreservation (FrontEndService.go, SearchService.go) on the bridges fork's retctx-reject-impl: every call sequential; the stages file (derive_stages.py on the healthy 100 % run) replaces this file for the central"
+}

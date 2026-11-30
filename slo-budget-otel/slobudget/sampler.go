@@ -72,6 +72,8 @@ type Sampler struct {
 	frozen      map[string]bool
 	healthyRate map[string]float64
 	quiet       map[string]int  // frozen services: consecutive periods below the trigger
+	thrPeriods  map[string]int  // freeze_arm_periods: periods in which the service had a threshold (_thr_periods)
+	ratioWithin map[string]int  // freeze_release_ratio: consecutive frozen periods with the fresh threshold within R (_ratio_within)
 	forced      map[uint64]bool // keep_parent: span ids to keep at p = 1 when they end (_forced)
 
 	// per-period counters (reset at the period end)
@@ -173,6 +175,8 @@ func NewSampler(cfg Config, graph *CallGraph, routesSLO map[string]float64, host
 	s.frozen = map[string]bool{}
 	s.healthyRate = map[string]float64{}
 	s.quiet = map[string]int{}
+	s.thrPeriods = map[string]int{}
+	s.ratioWithin = map[string]int{}
 	s.forced = map[uint64]bool{}
 	s.resetCounters()
 	return s, nil
@@ -508,10 +512,21 @@ func (s *Sampler) OnEnd(sp *Span, req *RequestState) Decision {
 
 // freezeSet is _freeze_set: services whose calibration is held for the next table.  A service
 // the rate trigger froze stays frozen until its FreezeRelease-th consecutive period below it.
+// 2026-11-29: with FreezeArmPeriods the healthy rate is learned only from periods in which the
+// service has a threshold and the trigger arms after that many such periods; with
+// FreezeReleaseRatio R a frozen service whose fresh threshold stays within [1/R, R] of the frozen
+// one for FreezeReleasePeriods periods is released (the fresh table adopted at this rebuild), and
+// one whose fresh threshold is beyond R stays frozen through the quiet release.
 func (s *Sampler) freezeSet() map[string]bool {
 	cfg := s.Cfg
 	out := map[string]bool{}
 	hasTable := s.Cal.HasTable()
+	R := cfg.FreezeReleaseRatio
+	s.Cal.KeepFrozenSamples = R > 0
+	withThr := map[string]bool{} // the services that have a threshold this period
+	for k := range s.Cal.B {
+		withThr[k.Service] = true
+	}
 	for _, svc := range s.spansSvc.keys {
 		nSp := s.spansSvc.vals[svc]
 		nOut := s.ndet[svc]
@@ -526,18 +541,43 @@ func (s *Sampler) freezeSet() map[string]bool {
 		}
 		rate := float64(nOut) / nSp
 		base, hasBase := s.healthyRate[svc]
-		if hasBase && nOut >= cfg.NMin && rate >= cfg.FreezeRateMult*math.Max(base, cfg.FreezeRateFloor) {
+		hasThr := withThr[svc]
+		if hasThr {
+			s.thrPeriods[svc]++
+		}
+		armed := cfg.FreezeArmPeriods <= 0 || s.thrPeriods[svc] >= cfg.FreezeArmPeriods // (a)
+		frozen := s.frozen[svc]
+		ratio, hasRatio := 0.0, false
+		if frozen && R > 0 { // (b): the fresh threshold against the frozen one
+			ratio, hasRatio = s.Cal.FreshRatio(svc)
+			if hasRatio && 1.0/R <= ratio && ratio <= R {
+				s.ratioWithin[svc]++
+			} else {
+				s.ratioWithin[svc] = 0
+			}
+			if s.ratioWithin[svc] >= cfg.FreezeReleasePeriods {
+				delete(s.quiet, svc)
+				delete(s.ratioWithin, svc)
+				continue // released: the window's fresh samples are adopted at this rebuild
+			}
+		}
+		if armed && hasBase && nOut >= cfg.NMin && rate >= cfg.FreezeRateMult*math.Max(base, cfg.FreezeRateFloor) {
 			out[svc] = true
 			s.quiet[svc] = 0
-		} else if s.frozen[svc] && s.quiet[svc]+1 < cfg.FreezeRelease {
+		} else if frozen && s.quiet[svc]+1 < cfg.FreezeRelease {
 			s.quiet[svc]++ // below the trigger, not yet released
 			out[svc] = true
+		} else if frozen && R > 0 && hasRatio && ratio > R {
+			out[svc] = true // (b): beyond R, the fresh samples still say fault: stays frozen
 		} else {
 			delete(s.quiet, svc)
-			if !hasBase {
-				s.healthyRate[svc] = rate
-			} else {
-				s.healthyRate[svc] = (1-cfg.FreezeEwma)*base + cfg.FreezeEwma*rate
+			delete(s.ratioWithin, svc)
+			if cfg.FreezeArmPeriods <= 0 || hasThr { // (a): learned only from periods with a threshold
+				if !hasBase {
+					s.healthyRate[svc] = rate
+				} else {
+					s.healthyRate[svc] = (1-cfg.FreezeEwma)*base + cfg.FreezeEwma*rate
+				}
 			}
 		}
 	}

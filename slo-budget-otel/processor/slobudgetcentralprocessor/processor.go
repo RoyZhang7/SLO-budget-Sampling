@@ -41,19 +41,24 @@ type central struct {
 	log  *zap.Logger
 	next consumer.Traces
 
-	mu           sync.Mutex
-	s            *slobudget.Sampler
-	graph        *graphLearner
-	reports      map[int64][]slobudget.AgentStats // period -> reports
-	update       *slobudget.CentralUpdate
-	version      int
-	period       int64
-	admitted     float64 // span units admitted this period (after the cap)
-	records      int     // records admitted this period (ckpt_record spans, at ckpt_record_cost units each)
-	recUnits     float64
-	recDrops     int
-	received     int // spans received this period
-	capDrops     int
+	mu       sync.Mutex
+	s        *slobudget.Sampler
+	graph    *graphLearner
+	reports  map[int64][]slobudget.AgentStats // period -> reports
+	update   *slobudget.CentralUpdate
+	version  int
+	period   int64
+	admitted float64 // span units admitted this period (after the cap)
+	records  int     // records admitted this period (ckpt_record spans, at ckpt_record_cost units each)
+	recUnits float64
+	recDrops int
+	received int // spans received this period
+	capDrops int
+	// the cap's drops by kind this period (user 2026-11-28): counted after the drop decision, so admission does not depend on them
+	dropOutliers int     // non-root server spans the agent kept as outliers (slobudget.reason outlier or escalate)
+	dropOrdinary int     // the other non-root server spans (plan samples, forced parents)
+	dropClients  int     // client spans
+	dropRoots    int     // root spans
 	spansEwma    float64 // spans per period, smoothed (for V* = frac x spans), over full periods only
 	fullPeriods  int     // traffic periods that fed the estimate; the cap is armed after two
 	vStar        float64
@@ -88,6 +93,10 @@ type periodSummary struct {
 	Records          int                `json:"records"`       // records admitted (their own line: not kept spans)
 	RecordUnits      float64            `json:"record_units"`  // ... and their cost in span units
 	RecordsDropped   int                `json:"records_cap_dropped"`
+	DroppedOutliers  int                `json:"cap_dropped_outliers"` // the cap's drops by kind; records: records_cap_dropped
+	DroppedOrdinary  int                `json:"cap_dropped_ordinary"`
+	DroppedClients   int                `json:"cap_dropped_clients"`
+	DroppedRoots     int                `json:"cap_dropped_roots"`
 	AgentRecords     int                `json:"agent_records"`     // records the agents exported, from their reports
 	BudgetPropagated int                `json:"budget_propagated"` // of those, with the SDK-issued budget
 }
@@ -208,7 +217,11 @@ func (c *central) admit(span ptrace.Span, svc string) bool {
 	if dur < 0 {
 		dur = 0
 	}
-	if v, ok := attrs.Get(attrReason); ok && v.AsString() == "ckpt_record" {
+	reason := ""
+	if v, ok := attrs.Get(attrReason); ok {
+		reason = v.AsString()
+	}
+	if reason == "ckpt_record" {
 		// a record (ids, times, the path bridge): not a kept span, not a calibration sample; its cost against the cap
 		cost := c.cfg.Sampler.CkptRecordCost
 		if !counts {
@@ -246,10 +259,26 @@ func (c *central) admit(span ptrace.Span, svc string) bool {
 	}
 	if c.admitted+1.0 > c.cap+1e-9 {
 		c.capDrops++
+		c.countDrop(span, reason)
 		return false
 	}
 	c.admitted += 1.0
 	return true
+}
+
+// countDrop counts a span the cap dropped by kind: client spans, roots, the agent's outliers (slobudget.reason outlier or
+// escalate), the other server spans (plan samples, forced parents).  Counting only: the decision was taken before.
+func (c *central) countDrop(span ptrace.Span, reason string) {
+	switch {
+	case span.Kind() == ptrace.SpanKindClient:
+		c.dropClients++
+	case span.ParentSpanID().IsEmpty():
+		c.dropRoots++
+	case reason == "outlier" || reason == "escalate":
+		c.dropOutliers++
+	default:
+		c.dropOrdinary++
+	}
 }
 
 // periodLoop closes a period `grace` after its wall-clock end.
@@ -336,7 +365,8 @@ func (c *central) closePeriod() {
 	c.update.Peers = maps.Clone(c.peers)
 	sum := periodSummary{Period: per, Received: c.received, Admitted: c.admitted, CapDropped: c.capDrops, Spans: totalSpans,
 		B: c.s.B, NNeed: slobudget.WireFloat(c.s.NNeed), VStar: c.vStar, Frozen: c.update.Frozen, Reports: len(reports), Table: map[string]float64{},
-		Demand: demand, Records: c.records, RecordUnits: c.recUnits, RecordsDropped: c.recDrops}
+		Demand: demand, Records: c.records, RecordUnits: c.recUnits, RecordsDropped: c.recDrops,
+		DroppedOutliers: c.dropOutliers, DroppedOrdinary: c.dropOrdinary, DroppedClients: c.dropClients, DroppedRoots: c.dropRoots}
 	for _, r := range reports {
 		sum.Requests += r.Requests
 		sum.KeptTotal += r.KeptTotal
@@ -358,7 +388,9 @@ func (c *central) closePeriod() {
 		c.log.Info("slobudget central period", zap.Int64("period", per), zap.Int("reports", len(reports)), zap.Int("requests", sum.Requests),
 			zap.Int("spans", totalSpans), zap.Int("received", c.received), zap.Float64("admitted", c.admitted), zap.Int("cap_dropped", c.capDrops), zap.Float64("demand", demand),
 			zap.Float64("v_star", c.vStar), zap.Float64("B", c.s.B), zap.Float64("n_need", c.s.NNeed), zap.Strings("frozen", c.update.Frozen),
-			zap.Int("table", len(c.s.Cal.Table)))
+			zap.Int("table", len(c.s.Cal.Table)),
+			zap.Int("cap_dropped_outliers", c.dropOutliers), zap.Int("cap_dropped_ordinary", c.dropOrdinary), zap.Int("cap_dropped_clients", c.dropClients),
+			zap.Int("cap_dropped_roots", c.dropRoots), zap.Int("records_cap_dropped", c.recDrops))
 		if c.cfg.Sampler.BudgetSplit != "pool" { // the shares: one line per service, the period's account and the next allowances
 			for _, r := range c.s.ShareReports() {
 				c.log.Info("slobudget central share", zap.Int64("period", per), zap.String("service", r.Service), zap.Float64("base", r.Base),
@@ -376,6 +408,7 @@ func (c *central) closePeriod() {
 		}
 	}
 	c.received, c.admitted, c.capDrops = 0, 0, 0
+	c.dropOutliers, c.dropOrdinary, c.dropClients, c.dropRoots = 0, 0, 0, 0
 	c.records, c.recUnits, c.recDrops = 0, 0, 0
 	c.period++
 }

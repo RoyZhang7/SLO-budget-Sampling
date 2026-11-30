@@ -25,8 +25,13 @@ import os
 import pathlib
 import sys
 
-SPANS_PER_PERIOD = 11500          # 100 req/s x 23 spans x 5 s, the deployment's measured volume
-SLO_MS = 23.4
+# the application (2026-11-29, apps/<APP>.env): Social Network's values unless the environment says otherwise
+SPANS_PER_PERIOD = float(os.environ.get("SPANS_PER_PERIOD") or 11500)   # 100 req/s x 23 spans x 5 s, the SN deployment's measured volume
+SLOS = json.loads(os.environ.get("SLO_JSON") or '{"compose_post": 23.4}')   # route -> SLO ms
+DEFAULT_ROUTE = os.environ.get("DEFAULT_ROUTE") or "compose_post"
+AGENT_DS = os.environ.get("AGENT_DS") or "otelcol-pb-es-ctr"             # the app's collector DaemonSet, replaced for a run
+JAEGER_SVC = os.environ.get("JAEGER_SVC") or "jaeger-pb-es-ctr"
+SERVICES_N = int(os.environ.get("SERVICES_N") or 12)
 SERVICE_PORT = 12345              # the services' gRPC port
 ARRIVAL_SLOTS = 1 << 20           # 16 MiB a node; how many are needed: README, arrival stamp
 SLOBUDGET_ARMS = ("chosen", "threshold", "keep-parent")
@@ -93,7 +98,11 @@ def sampler_overrides(arm: str) -> str:
         if not os.environ.get("TABLE_SMOOTH"):      # the rate table takes no extra smoothing unless asked
             lines += ["table_smooth: 1"]
         if arm != "threshold":
-            lines += ["budget_split: volume", "borrow: across+overdraft", "borrow_periods: 2", "borrow_floor_frac: 0.1", "record_charge: common"]
+            # BORROW_PERIODS: the overdraft length D (periods of base share a service may spend ahead; the plan grants the whole room
+            # 2 x base - debt as extra).  A run-time setting of the collector config, not an image: the queue line sets it (user,
+            # 2026-11-28); unset = 2, the validated rule
+            lines += ["budget_split: volume", "borrow: across+overdraft", f"borrow_periods: {int(os.environ.get('BORROW_PERIODS', '2'))}",
+                      "borrow_floor_frac: 0.1", "record_charge: common"]
         # the record's charge in span units: its wire bytes over the mean kept span's (RECORD_COST; the default is the measurement of
         # 2026-11-27: 174 B per record in the agent's batches (TestRecordBatchesShareTheResource) over 574 B per kept span at the gate
         # in validation run 1 = 0.304)
@@ -102,6 +111,14 @@ def sampler_overrides(arm: str) -> str:
     # ordinary plan rate takes effect one period after it is published, cuts at once; the filter's dropped spans count as seen
     if os.environ.get("FILTER_ON") == "1":
         lines += ["filter_on: true"]
+    # the freeze fix of 2026-11-29 ((a) + (b), approved at R = 1.25, off by default): FREEZE_ARM_PERIODS = the periods with a
+    # threshold before the rate trigger arms, FREEZE_RELEASE_RATIO = the fresh / frozen threshold band that releases a frozen
+    # service after freeze_release_periods periods.  Run-time settings of the collector config (an image from the fix's commit on);
+    # the queue line sets them for the freeze reruns only
+    if os.environ.get("FREEZE_ARM_PERIODS"):
+        lines += [f"freeze_arm_periods: {int(os.environ['FREEZE_ARM_PERIODS'])}"]
+    if os.environ.get("FREEZE_RELEASE_RATIO"):
+        lines += [f"freeze_release_ratio: {float(os.environ['FREEZE_RELEASE_RATIO']):g}"]
     return "".join(ln + "\n" for ln in lines)
 
 
@@ -112,7 +129,7 @@ def agent_config(arm: str, frac: float, v_star: float, seed: int, port: int, sha
   period: 5s
   central: http://slobudget-central:8081
   host: ${env:NODE_NAME}
-  default_route: compose_post
+  default_route: """ + DEFAULT_ROUTE + """
   root_hold: 2s
   notice_listen: ":7777"
   notice_port: 7777
@@ -138,7 +155,7 @@ def agent_config(arm: str, frac: float, v_star: float, seed: int, port: int, sha
         if os.environ.get("CHANGE_SET") == "1":   # records: the hold for the trace's kept-notice
             sb += f"  record_hold: {os.environ.get('RECORD_HOLD', '2s')}\n"
         if os.environ.get("EQUAL_SHARES") == "1":  # fix 2a (an image after 67e5767): the equal shares before the first update
-            sb += f"  standalone_v_star: {v_star:g}\n  services: 12\n"
+            sb += f"  standalone_v_star: {v_star:g}\n  services: {SERVICES_N}\n"
         sb += "  sampler:\n" + block(sampler_overrides(arm), 4)
         procs += sb
         pipe.append("slobudget")
@@ -236,8 +253,7 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
   cap_factor: 1.25
   refill_input: demand
   slo_ms:
-    compose_post: {SLO_MS}
-  default_route: compose_post
+{"".join(f"    {r}: {ms:g}" + chr(10) for r, ms in SLOS.items())}  default_route: {DEFAULT_ROUTE}
   count_kinds: all
   call_graph_file: /etc/slobudget/callgraph.json
   stats_log: true
@@ -300,7 +316,7 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
 processors:
 {block(procs, 2)}exporters:
   otlp:
-    endpoint: jaeger-pb-es-ctr:4317
+    endpoint: {JAEGER_SVC}:4317
     tls:
       insecure: true
     sending_queue:
@@ -527,7 +543,7 @@ spec:
     io.kompose.service: otelcol-pb-es-ctr
   ports:
     - {name: notice, port: 7777, targetPort: 7777, protocol: UDP}
-""")
+""".replace("otelcol-pb-es-ctr", AGENT_DS))
     mounts = "            - {name: config, mountPath: /etc/otelcol}\n"
     vols = "        - name: config\n          configMap: {name: slobudget-agent-config}\n"
     if a.arm == "reservoir":
@@ -566,21 +582,21 @@ spec:
 kind: DaemonSet
 metadata:
   labels:
-    io.kompose.service: otelcol-pb-es-ctr
-  name: otelcol-pb-es-ctr
+    io.kompose.service: {AGENT_DS}
+  name: {AGENT_DS}
   namespace: default
 spec:
   selector:
     matchLabels:
-      io.kompose.service: otelcol-pb-es-ctr
+      io.kompose.service: {AGENT_DS}
   template:
     metadata:
       labels:
-        io.kompose.service: otelcol-pb-es-ctr
+        io.kompose.service: {AGENT_DS}
         slobudget: agent
     spec:
       containers:
-{tee_c}        - name: otelcol-pb-es-ctr
+{tee_c}        - name: {AGENT_DS}
           image: {a.image}
           imagePullPolicy: IfNotPresent
           args: ["--config", "/etc/otelcol/config.yaml"]
@@ -605,7 +621,7 @@ spec:
             requests: {{cpu: "1", memory: 4Gi}}
 {sec}          volumeMounts:
 {mounts}      volumes:
-{vols}      hostname: otelcol-pb-es-ctr
+{vols}      hostname: {AGENT_DS}
       restartPolicy: Always
   updateStrategy:
     rollingUpdate:
