@@ -163,6 +163,8 @@ fi
 TT=""; [ "$ARM" = reservoir ] && TT="--ttable $STAGE3/reservoir-ttable.json"
 NT=""; [ "$TEE" = 1 ] || NT="--no-tee"
 [ "${CAPGATE:-1}" = 1 ] || NT="$NT --no-capgate"
+[ -z "${CAP_FACTOR:-}" ] || NT="$NT --cap-factor $CAP_FACTOR"   # B5 (2026-11-30): CAP_FACTOR=1000 = the gate stamps and counts only
+[ -z "${TAIL_POLICY:-}" ] || NT="$NT --tail-policy $TAIL_POLICY"   # item 1b (2026-11-30): composite = the stock tail processor holds the budget itself
 ARR=""; [ "$ARRIVAL" = 1 ] && ARR="--arrival $ARRIVAL_PIN${ARRIVAL_SLOTS:+ --arrival-slots $ARRIVAL_SLOTS}"
 # shellcheck disable=SC2086
 python3 "$MOD/tools/campaign/render.py" --arm "$ARM" --volume "$VOL" --seed "$SEED" --image "$IMG" $NT $TT $ARR \

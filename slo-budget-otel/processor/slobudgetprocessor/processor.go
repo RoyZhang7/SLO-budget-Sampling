@@ -57,6 +57,8 @@ const (
 	// ids, times and path bridge; not a kept span for the collectors and the evaluation
 	AttrRecord   = "slobudget.record"
 	RecordReason = "ckpt_record"
+	// ParentRecordReason marks the record of a kept outlier's parent (parent_record, 2026-11-30): ids, times, kind, name, status.
+	ParentRecordReason = "parent_record"
 )
 
 type interval struct{ start, end float64 }
@@ -410,6 +412,8 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 				attrs.PutStr(AttrReason, d.Reason)
 				if d.Reason == "parent" { // a flag reason, as for a server span: pin the root
 					a.notify(span.TraceID(), attrs)
+				} else if d.Reason == ParentRecordReason { // parent_record: the forced parent leaves as a record (charged by the sampler)
+					a.reduceToRecord(span, ParentRecordReason, false)
 				}
 			}
 			return d.Keep
@@ -438,7 +442,7 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 		a.holdServer(rs, ss, span, sp, req, now)
 		return false
 	}
-	forced := a.cfg.Sampler.KeepParent && a.s.IsForced(sp.SpanID)
+	forced := a.parentForcing() && a.s.IsForced(sp.SpanID)
 	d := a.s.OnEnd(&sp, &req.st)
 	a.afterDecision(span, &sp, d, forced, now)
 	a.countRefusal(d)
@@ -449,23 +453,28 @@ func (a *agent) decide(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrac
 	}
 	a.stamp(span, &sp, d, req)
 	a.markKept(span.TraceID(), now)
-	if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
+	if d.Reason == ParentRecordReason { // parent_record: the forced parent leaves as a record (charged by the sampler), no flag
+		a.reduceToRecord(span, ParentRecordReason, false)
+	} else if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
 		a.notify(span.TraceID(), attrs)
 	}
 	return true
 }
 
+// parentForcing reports whether kept outliers force their parent here (keep_parent, or parent_record for a record).
+func (a *agent) parentForcing() bool { return a.cfg.Sampler.KeepParent || a.cfg.Sampler.ParentRecord }
+
 // afterDecision is the keep_parent bookkeeping around one decision: the outcome of a
 // forced span, and for a kept outlier the force of its parent (already forced in the
 // sampler) and of its `_br` anchor, broadcast to the peers.  Called with a.mu held.
 func (a *agent) afterDecision(span ptrace.Span, sp *slobudget.Span, d slobudget.Decision, forced bool, now time.Time) {
-	if !a.cfg.Sampler.KeepParent {
+	if !a.parentForcing() {
 		return
 	}
 	if forced {
 		delete(a.forcedAt, sp.SpanID)
 		switch {
-		case d.Keep && d.Reason == "parent":
+		case d.Keep && (d.Reason == "parent" || d.Reason == ParentRecordReason):
 			a.stats.forcedKept++
 		case !d.Keep:
 			a.stats.forcedRefused++
@@ -478,7 +487,7 @@ func (a *agent) afterDecision(span ptrace.Span, sp *slobudget.Span, d slobudget.
 	tid := [16]byte(span.TraceID())
 	a.forceHere(sp.ParentSpanID, now)
 	a.broadcastForce(tid, span.ParentSpanID(), sp.ParentSpanID, now)
-	if a.cfg.KeepParentAnchor {
+	if a.cfg.Sampler.KeepParent && a.cfg.KeepParentAnchor && !a.cfg.Sampler.ParentRecord { // the anchor only for keep_parent
 		if anchor, ok := brAnchor(span.Attributes()); ok {
 			if aid := spanIDToU64(anchor); aid != 0 && aid != sp.ParentSpanID {
 				a.s.Force(aid)
@@ -514,7 +523,7 @@ type lateSpan struct {
 
 // keepAside copies a dropped span into the late buffer (keep_parent with a grace window).  Called with a.mu held.
 func (a *agent) keepAside(rs ptrace.ResourceSpans, ss ptrace.ScopeSpans, span ptrace.Span, sp slobudget.Span, req *request, now time.Time) {
-	if !a.cfg.Sampler.KeepParent || a.cfg.KeepParentGrace <= 0 || sp.IsRoot {
+	if !a.parentForcing() || a.cfg.KeepParentGrace <= 0 || sp.IsRoot {
 		return
 	}
 	td := ptrace.NewTraces()
@@ -550,7 +559,11 @@ func (a *agent) recoverLate(id uint64, now time.Time) bool {
 	a.stats.forceLateRecovered++
 	span := l.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
 	a.stamp(span, &l.sp, d, l.req)
-	a.notify(span.TraceID(), span.Attributes())
+	if d.Reason == ParentRecordReason { // parent_record: the late forced parent leaves as a record, no flag
+		a.reduceToRecord(span, ParentRecordReason, true)
+	} else {
+		a.notify(span.TraceID(), span.Attributes())
+	}
 	a.markKept(span.TraceID(), now)
 	l.td.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
 	return true
@@ -764,13 +777,13 @@ func (a *agent) releaseServer(p *pendingServer, now time.Time) {
 		p.sp.Own = 0
 	}
 	span := p.td.ResourceSpans().At(0).ScopeSpans().At(0).Spans().At(0)
-	forced := a.cfg.Sampler.KeepParent && a.s.IsForced(p.sp.SpanID)
+	forced := a.parentForcing() && a.s.IsForced(p.sp.SpanID)
 	d := a.s.OnEnd(&p.sp, &p.req.st)
 	a.afterDecision(span, &p.sp, d, forced, now)
 	a.countRefusal(d)
 	a.noteChild(p.req, p.parent, d.Keep)
 	if !d.Keep {
-		if a.cfg.Sampler.KeepParent && a.cfg.KeepParentGrace > 0 {
+		if a.parentForcing() && a.cfg.KeepParentGrace > 0 {
 			a.lateBuf[p.sp.SpanID] = &lateSpan{td: p.td, sp: p.sp, req: p.req, at: now}
 		}
 		a.recordHeld(p, now)
@@ -778,7 +791,9 @@ func (a *agent) releaseServer(p *pendingServer, now time.Time) {
 	}
 	a.stamp(span, &p.sp, d, p.req)
 	a.markKept(span.TraceID(), now)
-	if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
+	if d.Reason == ParentRecordReason { // parent_record: the forced parent leaves as a record, no flag
+		a.reduceToRecord(span, ParentRecordReason, false)
+	} else if d.Reason != "plan" || a.cfg.Sampler.RootFlagOn == "any" {
 		a.notify(span.TraceID(), span.Attributes())
 	}
 	p.td.ResourceSpans().MoveAndAppendTo(a.out.ResourceSpans())
@@ -1349,6 +1364,13 @@ func (a *agent) flushRecords() {
 // about 80 % of a span's wire size, so a record keeps the least that reconstruction (ids, _br, _d) and the evaluation (the
 // reason) need.  It is charged to its service.
 func (a *agent) makeRecord(span ptrace.Span, svc string, late bool) {
+	a.reduceToRecord(span, RecordReason, late)
+	a.s.ChargeRecord(svc, a.cfg.Sampler.CkptRecordCost)
+}
+
+// reduceToRecord is the reduction of makeRecord without the charge: a parent_record (2026-11-30) is charged by the sampler
+// when it decides it, so the agent only reduces the span and marks it with that reason.
+func (a *agent) reduceToRecord(span ptrace.Span, reason string, late bool) {
 	attrs := span.Attributes()
 	attrs.RemoveIf(func(k string, _ pcommon.Value) bool {
 		switch k {
@@ -1357,10 +1379,9 @@ func (a *agent) makeRecord(span ptrace.Span, svc string, late bool) {
 		}
 		return true
 	})
-	attrs.PutStr(AttrReason, RecordReason)
+	attrs.PutStr(AttrReason, reason)
 	span.Events().RemoveIf(func(ptrace.SpanEvent) bool { return true })
 	span.Links().RemoveIf(func(ptrace.SpanLink) bool { return true })
-	a.s.ChargeRecord(svc, a.cfg.Sampler.CkptRecordCost)
 	a.stats.records++
 	if late {
 		a.stats.recordsLate++

@@ -101,7 +101,9 @@ HASH_OPTIONAL = {"n_need_healthy": False, "plan_coin": "span", "n_need_decay": 0
                  # the change set of 2026-11-27: the per-service budget, the table indexed by arrival rate, the records
                  "budget_split": "pool", "borrow": "none", "borrow_floor": 20, "borrow_periods": 2, "borrow_floor_frac": 0.0,
                  "table_mode": "window", "rate_alpha": 0.1, "rate_ratio": 2 ** 0.5, "records": "none", "ckpt_record_cost": 81 / 564,
-                 "lend_outliers_first": False, "overdraft_limit": "none", "lend_keep": "frac", "record_charge": "common"}
+                 "lend_outliers_first": False, "overdraft_limit": "none", "lend_keep": "frac", "record_charge": "common",
+                 # the two candidate rules of 2026-11-30: the parent record and the late root, off by default
+                 "parent_record": False, "late_root": False}
 # Stage 2d: outlier_trigger and own_margin enter the hash only for the own trigger, so that a
 # duration-trigger configuration hashes as it did before the fields existed
 TRIGGER_VARIANTS = [("duration m=0.1", {"outlier_trigger": "duration", "outlier_margin": 0.1})] + [

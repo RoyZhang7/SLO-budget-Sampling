@@ -256,6 +256,12 @@ class BudgetConfig:
     keep_parent: bool = False       # also keep the parent of a kept outlier
     keep_parent_anchor: bool = True  # keep_parent: also its checkpoint anchor (the caller's server span) when the parent is a
                                      # client span, as the live agent does (keep_parent_anchor)
+    parent_record: bool = False     # 2026-11-30 (a): a kept outlier's parent (the caller's client span) leaves as a record (ids,
+                                    # times, kind, name, status; reason parent_record) at ckpt_record_cost when its own decision does
+                                    # not keep it as a full span: keep_parent's force without the anchor, the forced span reduced to
+                                    # a record; charged as the checkpoint records are (record_charge)
+    late_root: bool = False         # 2026-11-30 (b): the root span of a request whose root duration exceeds its route's SLO is
+                                    # always kept at p = 1 (reason late_root), outside the shares like the pinned root
     unbounded: bool = False         # threshold-only: no budget, no pool, N_need = inf
     filter_on: bool = False         # the in-service filter is deployed: a rise of a service's ordinary plan rate takes effect one
                                     # period after it is published (the filter, one table stale, then never drops a span the agent
@@ -658,14 +664,16 @@ class BudgetSampler(Sampler):
         self._nseen[svc] = self._nseen.get(svc, 0) + 1
         return self._account(span, req, p, pol)
 
-    def _keep_root(self, span: Span) -> tuple[bool, float, str]:
-        """Pinned root: kept at p = 1, outside the request budget and the host pool."""
+    def _keep_root(self, span: Span, reason: str = "root") -> tuple[bool, float, str]:
+        """Pinned root: kept at p = 1, outside the request budget and the host pool (late_root: the same, reason late_root)."""
         self._kept_total += 1
-        self._kept_by_reason["root"] = self._kept_by_reason.get("root", 0) + 1
+        self._kept_by_reason[reason] = self._kept_by_reason.get(reason, 0) + 1
         self._observe(span, 1.0, "root")
-        return True, 1.0, "root"
+        return True, 1.0, reason
 
     def _decide_root(self, span: Span, req: RequestState) -> tuple[bool, float, str]:
+        if self.cfg.late_root and span.duration > self.slo.get(span.route, math.inf):   # (b): a request over its SLO keeps its root
+            return self._keep_root(span, "late_root")
         pol = self.cfg.root_policy
         if pol == "pin":
             return self._keep_root(span)
@@ -703,8 +711,22 @@ class BudgetSampler(Sampler):
         p = span.parent_idx
         self._forced.add(p)
         par = self.spans[p]
-        if self.cfg.keep_parent_anchor and par.kind == "client" and par.parent_idx >= 0:
+        if self.cfg.keep_parent and self.cfg.keep_parent_anchor and not self.cfg.parent_record and par.kind == "client" and par.parent_idx >= 0:
             self._forced.add(par.parent_idx)
+
+    def _parent_record(self, span: Span) -> tuple[bool, float, str]:
+        """parent_record: the forced parent of a kept outlier leaves as a record (what the agent's makeRecord keeps: ids, times,
+        kind, name, status) at ckpt_record_cost, charged as the checkpoint records are (record_charge); it is neither a calibration
+        sample nor a flag, and it does not count in kept_total (as a ckpt_record)."""
+        c = self.cfg.ckpt_record_cost
+        self._kept_by_reason["parent_record"] = self._kept_by_reason.get("parent_record", 0) + 1
+        if self.cfg.budget_split != "pool":
+            if self.cfg.record_charge == "service":
+                self._sh_spent[span.service] = self._sh_spent.get(span.service, 0) + c
+            self._sh_rec[span.service] = self._sh_rec.get(span.service, 0.0) + c
+        self._rec_n += 1
+        self._rec_cost += c
+        return True, 1.0, "parent_record"
 
     def _decide_span(self, span: Span, req: RequestState) -> tuple[bool, float, str]:
         """The Decide(...) of the plan: reads the span, the baggage and the
@@ -713,8 +735,10 @@ class BudgetSampler(Sampler):
         svc = span.service
         if self._esc and self._esc.get(span.idx):
             return self._spend(span, req, 1.0, "escalate")
-        if cfg.keep_parent and span.idx in self._forced:
+        if (cfg.keep_parent or cfg.parent_record) and span.idx in self._forced:
             self._forced.discard(span.idx)
+            if cfg.parent_record:                  # the forced parent leaves as a record
+                return self._parent_record(span)
             if cfg.budget_split != "pool":        # outside the shares: its expected count comes off V* before the split
                 return self._share_spend(span, req, 1.0, "parent", charge=False)
             return self._spend(span, req, 1.0, "parent")
@@ -730,7 +754,7 @@ class BudgetSampler(Sampler):
                     return False, 0.0, "pool"
                 self._nseen[svc] = self._nseen.get(svc, 0) + 1
                 keep, p, reason = self._spend(span, req, 1.0, "outlier", skip_budget=True)
-                if keep and cfg.keep_parent and span.parent_idx >= 0:
+                if keep and (cfg.keep_parent or cfg.parent_record) and span.parent_idx >= 0:
                     self._force_parent(span)
                 return keep, p, reason
             if self._exhausted(span, req):
@@ -747,7 +771,7 @@ class BudgetSampler(Sampler):
             if p < 1.0 and self.rng.random() >= p:
                 return False, p, "outlier_coin"
             keep, p, reason = self._spend(span, req, p, "outlier")
-            if keep and cfg.keep_parent and span.parent_idx >= 0:
+            if keep and (cfg.keep_parent or cfg.parent_record) and span.parent_idx >= 0:
                 self._force_parent(span)
             return keep, p, reason
         p = self._plan_p.get(svc, cfg.initial_plan_p) * self._plan_scale.get(span.host, 1.0)
@@ -834,7 +858,7 @@ class BudgetSampler(Sampler):
             keep, p, reason = self._share_spend(span, req, 1.0, "outlier")
             if keep:
                 self._sh_spent_out[svc] = self._sh_spent_out.get(svc, 0) + 1
-                if cfg.keep_parent and span.parent_idx >= 0:
+                if (cfg.keep_parent or cfg.parent_record) and span.parent_idx >= 0:
                     self._force_parent(span)
             return keep, p, reason
         self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + 1
@@ -889,7 +913,7 @@ class BudgetSampler(Sampler):
         # this period's allowances, for the record (base, lent, borrowed, extra for outliers, ordinary allowance)
         cur = {s: (self._sh_base.get(s, 0.0), self._sh_lent.get(s, 0.0), self._sh_alloc.get(s, 0.0), self._sh_extra.get(s, 0.0),
                    self._sh_ord.get(s, 0.0)) for s in svcs}
-        roots = self._kept_by_reason.get("root", 0)
+        roots = self._kept_by_reason.get("root", 0) + self._kept_by_reason.get("late_root", 0)
         self._sh_root_exp = float(roots) if self._sh_root_exp is None else (1 - a) * self._sh_root_exp + a * roots
         common = cfg.record_charge == "common"
         parents = self._kept_by_reason.get("parent", 0)
@@ -1060,9 +1084,9 @@ class BudgetSampler(Sampler):
         self._t = t
         svc = span.service
         if cfg.budget_split != "pool":
-            if cfg.keep_parent and span.idx in self._forced:
+            if (cfg.keep_parent or cfg.parent_record) and span.idx in self._forced:
                 self._forced.discard(span.idx)
-                out = self._share_spend(span, req, 1.0, "parent", charge=False)
+                out = self._parent_record(span) if cfg.parent_record else self._share_spend(span, req, 1.0, "parent", charge=False)
             else:
                 p = self._plan_p.get(svc, cfg.initial_plan_p)
                 if cfg.plan_coin in ("trace", "trace_hash"):
@@ -1095,9 +1119,9 @@ class BudgetSampler(Sampler):
             self._spans_host[span.host] = self._spans_host.get(span.host, 0) + 1 + span.dropped_before
             self._svc_host[svc] = span.host
             self._spans_svc[svc] = self._spans_svc.get(svc, 0) + 1 + span.dropped_before
-            if cfg.keep_parent and span.idx in self._forced:
+            if (cfg.keep_parent or cfg.parent_record) and span.idx in self._forced:
                 self._forced.discard(span.idx)
-                out = self._spend(span, req, 1.0, "parent")
+                out = self._parent_record(span) if cfg.parent_record else self._spend(span, req, 1.0, "parent")
             else:
                 p = self._plan_p.get(svc, cfg.initial_plan_p) * self._plan_scale.get(span.host, 1.0)
                 if cfg.plan_coin in ("trace", "trace_hash"):
@@ -1256,7 +1280,7 @@ class BudgetSampler(Sampler):
         for svc, n in self._spans_svc.items():
             prev = self.N_exp.get(svc)
             self.N_exp[svc] = float(n) if prev is None else (1 - cfg.rate_ewma) * prev + cfg.rate_ewma * n
-        if cfg.records != "none":
+        if cfg.records != "none" or cfg.parent_record:
             rc = self._rec_cost
             self.rec_exp = float(rc) if self.rec_exp is None else (1 - cfg.rate_ewma) * self.rec_exp + cfg.rate_ewma * rc
         if cfg.budget_split != "pool":                  # the client keeps (outside the shares) come off V* before the split
@@ -1273,7 +1297,7 @@ class BudgetSampler(Sampler):
                            "plan_scale_min": min(self._plan_scale.values()) if self._plan_scale else 1.0,
                            "T_ratio": self._t_ratio(), "frozen": sorted(self._frozen), "prior_hits": prior_hits})
         self.cal.prior_hits = 0
-        if cfg.records != "none":
+        if cfg.records != "none" or cfg.parent_record:
             self._diag[-1]["records"] = (self._rec_n, round(self._rec_cost, 3))
         if cfg.budget_split != "pool":
             self._share_plan(period)
@@ -1342,7 +1366,7 @@ class BudgetSampler(Sampler):
             return
         if cfg.unbounded or cfg.outlier_policy == "first":
             roots = self.R_exp if cfg.root_policy == "pin" else 0.0
-            recs = (self.rec_exp or 0.0) if cfg.records != "none" else 0.0      # the records count in the arm's volume
+            recs = (self.rec_exp or 0.0) if (cfg.records != "none" or cfg.parent_record) else 0.0      # the records count in the arm's volume
             target = max(cfg.ordinary_floor * v_star, v_star - roots - self.out_exp - recs)
         else:
             # a request keeps Binomial(spans, p) ordinary spans; aiming below B

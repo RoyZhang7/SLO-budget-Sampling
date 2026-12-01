@@ -74,7 +74,8 @@ type Sampler struct {
 	quiet       map[string]int  // frozen services: consecutive periods below the trigger
 	thrPeriods  map[string]int  // freeze_arm_periods: periods in which the service had a threshold (_thr_periods)
 	ratioWithin map[string]int  // freeze_release_ratio: consecutive frozen periods with the fresh threshold within R (_ratio_within)
-	forced      map[uint64]bool // keep_parent: span ids to keep at p = 1 when they end (_forced)
+	forced      map[uint64]bool // keep_parent / parent_record: span ids to keep (or record) when they end (_forced)
+	slo         map[string]float64 // route -> end-to-end SLO (s): late_root
 
 	// per-period counters (reset at the period end)
 	nseen        map[string]int // outliers counted by the N_need rule (kept or coin-dropped)
@@ -178,6 +179,10 @@ func NewSampler(cfg Config, graph *CallGraph, routesSLO map[string]float64, host
 	s.thrPeriods = map[string]int{}
 	s.ratioWithin = map[string]int{}
 	s.forced = map[uint64]bool{}
+	s.slo = map[string]float64{}
+	for r, v := range routesSLO {
+		s.slo[r] = v
+	}
 	s.resetCounters()
 	return s, nil
 }
@@ -197,15 +202,30 @@ func (s *Sampler) IsForced(spanID uint64) bool { return s.forced[spanID] }
 // AnchorSpanID: it forces the anchor itself from the _br attribute.
 func (s *Sampler) forceParent(sp *Span) {
 	s.forced[sp.ParentSpanID] = true
-	if s.Cfg.KeepParentAnchor && sp.AnchorSpanID != 0 && sp.AnchorSpanID != sp.ParentSpanID {
+	if s.Cfg.KeepParent && s.Cfg.KeepParentAnchor && !s.Cfg.ParentRecord && sp.AnchorSpanID != 0 && sp.AnchorSpanID != sp.ParentSpanID {
 		s.forced[sp.AnchorSpanID] = true
 	}
 }
+
+// parentRecord is _parent_record (parent_record, 2026-11-30): the forced parent of a kept outlier leaves as a record (what the
+// agent's makeRecord keeps: ids, times, kind, name, status) at CkptRecordCost, charged as the checkpoint records are; it is
+// neither a calibration sample nor a flag, and it does not count in keptTotal (as a ckpt_record).
+func (s *Sampler) parentRecord(sp *Span) Decision {
+	s.keptByReason["parent_record"]++
+	s.ChargeRecord(sp.Service, s.Cfg.CkptRecordCost)
+	return Decision{true, 1.0, "parent_record"}
+}
+
+// parentForcing reports whether kept outliers force their parent (keep_parent, or parent_record for a record).
+func (s *Sampler) parentForcing() bool { return s.Cfg.KeepParent || s.Cfg.ParentRecord }
 
 // ForceKeep keeps a span the sampler already dropped because a force for it came late (keep_parent, the agent's grace
 // window): the forced spend at p = 1 with the reason parent_late; the span was counted as seen when it was decided.
 func (s *Sampler) ForceKeep(sp *Span, req *RequestState) Decision {
 	delete(s.forced, sp.SpanID)
+	if s.Cfg.ParentRecord { // the late forced parent leaves as a record too
+		return s.parentRecord(sp)
+	}
 	if s.sh.on {
 		return s.shareSpend(sp, req, 1.0, "parent_late", false)
 	}
@@ -382,14 +402,23 @@ func (s *Sampler) spend(sp *Span, req *RequestState, p float64, reason string) D
 	return s.account(sp, req, p, reason)
 }
 
-func (s *Sampler) keepRoot(sp *Span) Decision {
+func (s *Sampler) keepRoot(sp *Span) Decision { return s.keepRootAs(sp, "root") }
+
+// keepRootAs is _keep_root: the root kept at p = 1 outside the request budget and the host pool, with the given reason
+// (root, or late_root for a request over its SLO).
+func (s *Sampler) keepRootAs(sp *Span, reason string) Decision {
 	s.keptTotal++
-	s.keptByReason["root"]++
+	s.keptByReason[reason]++
 	s.observe(sp, 1.0, "root")
-	return Decision{true, 1.0, "root"}
+	return Decision{true, 1.0, reason}
 }
 
 func (s *Sampler) decideRoot(sp *Span, req *RequestState) Decision {
+	if s.Cfg.LateRoot { // (b): a request over its route's SLO keeps its root
+		if slo, ok := s.slo[sp.Route]; ok && sp.Duration > slo {
+			return s.keepRootAs(sp, "late_root")
+		}
+	}
 	pol := s.Cfg.RootPolicy
 	if pol == "pin" {
 		return s.keepRoot(sp)
@@ -435,8 +464,11 @@ func (s *Sampler) outlierTest(sp *Span) (outlier bool, miss float64) {
 // span, the baggage state and the per-period counters only.
 func (s *Sampler) decideSpan(sp *Span, req *RequestState) Decision {
 	svc := sp.Service
-	if s.Cfg.KeepParent && s.forced[sp.SpanID] { // the parent of a kept outlier
+	if s.parentForcing() && s.forced[sp.SpanID] { // the parent of a kept outlier
 		delete(s.forced, sp.SpanID)
+		if s.Cfg.ParentRecord { // the forced parent leaves as a record
+			return s.parentRecord(sp)
+		}
 		if s.sh.on { // outside the shares: its expected count comes off V* before the split
 			return s.shareSpend(sp, req, 1.0, "parent", false)
 		}
@@ -462,7 +494,7 @@ func (s *Sampler) decideSpan(sp *Span, req *RequestState) Decision {
 			return Decision{false, p, "outlier_coin"}
 		}
 		d := s.spend(sp, req, p, "outlier")
-		if d.Keep && s.Cfg.KeepParent && !sp.IsRoot {
+		if d.Keep && s.parentForcing() && !sp.IsRoot {
 			s.forceParent(sp)
 		}
 		return d
@@ -644,7 +676,7 @@ func (s *Sampler) OnPeriodEnd(period int, collectorVolume float64) {
 			s.nExp.set(svc, n)
 		}
 	}
-	if cfg.Records != "none" {
+	if cfg.Records != "none" || cfg.ParentRecord {
 		rc := s.sh.recCost
 		if !s.hasRecExp {
 			s.recExp, s.hasRecExp = rc, true
@@ -712,7 +744,7 @@ func (s *Sampler) replan(vStar float64) {
 			roots = s.REXp
 		}
 		recs := 0.0 // the records count in the arm's volume
-		if cfg.Records != "none" {
+		if cfg.Records != "none" || cfg.ParentRecord {
 			recs = s.recExp
 		}
 		target = math.Max(cfg.OrdinaryFloor*vStar, vStar-roots-s.outExp-recs)

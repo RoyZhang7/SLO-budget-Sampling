@@ -43,6 +43,7 @@ CFG=$1; RATE=$2; REP=$3
 : "${IMAGE_TAG:=20261121-224737}"
 : "${ARRIVAL_PIN:=/sys/fs/bpf/slobudget}"; : "${ARRIVAL_SLOTS:=}"     # slots: empty: render.py's default
 : "${CALLGRAPH:=$MOD/deploy/callgraph.stages.json}"
+: "${LEAN:=}"   # attribute keys the central deletes before the store (configs E-lean, F-lean; render.py --lean)
 IMG=10.10.1.1:30000/otelcol-slobudget:$IMAGE_TAG
 # shellcheck disable=SC1091
 source "$MOD/tools/campaign/faults.env"
@@ -50,9 +51,9 @@ RD=$OVD/$CFG-r$RATE-$REP
 mkdir -p "$RD"
 rm -f "$RD/failed" "$RD/collected"
 log() { echo "$(date '+%F %T') $*" | tee -a "$RD/run.log"; }
-ours() { case "$CFG" in C|D|E|F|G) return 0 ;; esac; return 1; }    # our image's agents and a central
-stamped() { case "$CFG" in E|G) return 0 ;; esac; return 1; }     # the eBPF arrival program is attached
-ARM=chosen; [ "$CFG" = F ] && ARM=tail
+ours() { case "$CFG" in C|D|E|F|G|E-lean|F-lean) return 0 ;; esac; return 1; }    # our image's agents and a central
+stamped() { case "$CFG" in E|G|E-lean) return 0 ;; esac; return 1; }     # the eBPF arrival program is attached
+ARM=chosen; case "$CFG" in F|F-lean) ARM=tail ;; esac
 restore() {
     if [ "$(kubectl get ds otelcol-pb-es-ctr -o jsonpath='{.spec.template.spec.containers[0].image}')" != "$STOCK_COLLECTOR_IMAGE" ]; then
         kubectl replace -f "$STAGE3/otelcol-ds.stock.yaml" >> "$RD/run.log" 2>&1
@@ -85,14 +86,16 @@ arrival_logs() {
 fail() { log "FAILED: $*"; echo "$*" > "$RD/failed"; stamped && arrival_logs; restore; exit 1; }
 # BRIDGE_KIND is explicit in every config: kubectl set env keeps the last value otherwise
 case "$CFG" in
-    A) ENVS="OTEL_SAMPLE_RATIO=0 SLO_BUDGET_PORT=off BRIDGE_KIND=pb SLO_FILTER-" ;;
-    B) ENVS="OTEL_SAMPLE_RATIO=0.12 SLO_BUDGET_PORT=off BRIDGE_KIND=pb SLO_FILTER-" ;;
-    C) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER-" ;;
-    D) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=v SLO_FILTER-" ;;
-    E) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER-" ;;
-    F) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER-" ;;
+    A) ENVS="OTEL_SAMPLE_RATIO=0 SLO_BUDGET_PORT=off BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
+    B) ENVS="OTEL_SAMPLE_RATIO=0.12 SLO_BUDGET_PORT=off BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
+    C) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
+    D) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=v SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
+    E) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
+    F) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-" ;;
     G) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER=on SLO_ARRIVAL_PIN=$ARRIVAL_PIN" ;;   # E with the in-service filter (the services' image must have it and the bpf mount)
-    *) echo "config A, B, C, D, E, F or G"; exit 2 ;;
+    E-lean) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-"; LEAN="slo.*,slobudget.admit_ns,slobudget.arrival_ns,slobudget.arrival_source,slobudget.children_seen" ;;   # E with the evaluation-only attributes deleted at the central before the store (user 2026-11-30)
+    F-lean) ENVS="OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN-"; LEAN="slo.*,slobudget.admit_ns" ;;   # F likewise
+    *) echo "config A, B, C, D, E, F, G, E-lean or F-lean"; exit 2 ;;
 esac
 [ "$CFG" = G ] && export FILTER_ON=1   # the collector's sampler runs with the filter deployed (render.py: filter_on, a rise of a published rate takes effect a period late)
 # our arm (C, D, E, G) runs the final design: the change set of 2026-11-27 and the overdraft length D (BORROW_PERIODS, default 4);
@@ -129,7 +132,7 @@ log "$(tail -1 "$RD/reseed.log")"
 if ours; then
     # shellcheck disable=SC2086
     python3 "$MOD/tools/campaign/render.py" --arm "$ARM" --volume 0.12 --rate "$RATE" --seed "$REP" --image "$IMG" --no-tee --tail-wait "$TAIL_WAIT" \
-        --callgraph "$CALLGRAPH" $ARR > "$RD/manifests.yaml" || fail "render"
+        --callgraph "$CALLGRAPH" $ARR ${LEAN:+--lean "$LEAN"} > "$RD/manifests.yaml" || fail "render"
     kubectl apply -f "$RD/manifests.yaml" >> "$RD/run.log" 2>&1 || fail "apply"
     kubectl rollout status deploy/slobudget-central --timeout=180s >> "$RD/run.log" 2>&1 || fail "central did not come up"
     kubectl rollout status ds/otelcol-pb-es-ctr --timeout=300s >> "$RD/run.log" 2>&1 || fail "agents did not roll"
@@ -160,7 +163,7 @@ for p in $APP_PODS; do
     fi
 done
 APP_ENV=$(kubectl get deploy composepost-service-pb-es-ctr -o jsonpath='{range .spec.template.spec.containers[0].env[*]}{.name}={.value}{" "}{end}' \
-    | tr ' ' '\n' | grep -E '^(OTEL_SAMPLE_RATIO|SLO_BUDGET_PORT|BRIDGE_KIND)=' | tr '\n' ' ')
+    | tr ' ' '\n' | grep -E '^(OTEL_SAMPLE_RATIO|SLO_BUDGET_PORT|BRIDGE_KIND|SLO_FILTER|SLO_ARRIVAL_PIN)=' | tr '\n' ' ')
 log "app env: $APP_ENV"
 # shellcheck disable=SC2086
 WANT=$(printf '%s\n' $ENVS | grep -v -- '-$' | sort | tr '\n' ' ')
@@ -241,7 +244,7 @@ try:
     src = json.load(open("$MOD/SOURCE.json"))
 except (OSError, ValueError):
     src = {}
-meta = {"config": "$CFG", "rate": $RATE, "rep": $REP, "dur_s": $DUR, "t0": $T0, "t1": $T1, "load": "wrk $LOAD", "app_env": "$APP_ENV".split(),
+meta = {"config": "$CFG", "lean": "$LEAN" or None, "rate": $RATE, "rep": $REP, "dur_s": $DUR, "t0": $T0, "t1": $T1, "load": "wrk $LOAD", "app_env": "$APP_ENV".split(),
         "volume_target_spans_per_period": round(0.12 * 11500 * ($RATE / 100)) if "$CFG" in ("C", "D", "E", "G") else None,
         "arrival_pin": "$ARRIVAL_PIN" if "$CFG" in ("E", "G") else None, "callgraph": os.path.basename("$CALLGRAPH") if "$CFG" in ("C", "D", "E", "G") else None,
         "sampler_env": ({"change_set": "${CHANGE_SET:-}", "borrow_periods": int("${BORROW_PERIODS:-0}" or 0), "filter_on": "${FILTER_ON:-}"} if "$CFG" in ("C", "D", "E", "G") else None),

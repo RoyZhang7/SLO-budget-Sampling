@@ -37,6 +37,13 @@ type Config struct {
 	// KeepParentAnchor: with keep_parent, a kept outlier also forces its checkpoint anchor (the caller's server span) when its
 	// parent is a client span (the replay: Span.AnchorSpanID; the agent forces the anchor itself from the _br attribute).
 	KeepParentAnchor bool `json:"keep_parent_anchor" mapstructure:"keep_parent_anchor"`
+	// ParentRecord (2026-11-30, rule a): a kept outlier's parent (the caller's client span) leaves as a record (ids, times, kind,
+	// name, status; reason parent_record) at CkptRecordCost when its own decision does not keep it as a full span: keep_parent's
+	// force without the anchor, the forced span reduced to a record, charged as the checkpoint records are (RecordCharge).
+	ParentRecord bool `json:"parent_record" mapstructure:"parent_record"`
+	// LateRoot (2026-11-30, rule b): the root span of a request whose root duration exceeds its route's SLO is always kept at
+	// p = 1 (reason late_root), outside the shares like the pinned root.
+	LateRoot bool `json:"late_root" mapstructure:"late_root"`
 	Unbounded        bool `json:"unbounded" mapstructure:"unbounded"`
 	// FilterOn: the in-service filter is deployed: a rise of a service's ordinary plan rate takes effect one period after it is
 	// published (the filter, one table stale, then never drops a span the agent keeps); cuts and the outlier allowances apply at once.

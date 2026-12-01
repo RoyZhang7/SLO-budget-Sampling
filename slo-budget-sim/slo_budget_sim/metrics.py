@@ -420,7 +420,7 @@ def compute(corpus: Corpus, arrays: CorpusArrays, res: RunResult, within: float 
     window = (A.end >= t_fault) if fault else np.ones(n, dtype=bool)
     warm = A.period >= 1                        # after the cold-start period
     reasons = np.array(res.kept_reason) if len(res.kept_reason) else np.array([], dtype=str)
-    is_rec = (reasons == "root_record") | (reasons == "ckpt_record")
+    is_rec = (reasons == "root_record") | (reasons == "ckpt_record") | (reasons == "parent_record")
     cost = res.kept_cost
     holes = np.zeros(n, dtype=np.int64)
     holes[res.kept_idx] = res.kept_holes

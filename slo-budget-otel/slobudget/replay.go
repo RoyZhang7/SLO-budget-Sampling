@@ -87,7 +87,7 @@ func Replay(c *Corpus, cfg Config, vStar, cap float64, seed uint64, oracle *Cali
 		cost := 1.0
 		if reason == "root_record" {
 			cost = cfg.RecordCost
-		} else if reason == "ckpt_record" {
+		} else if reason == "ckpt_record" || reason == "parent_record" {
 			cost = cfg.CkptRecordCost
 		}
 		st.KeptPre++

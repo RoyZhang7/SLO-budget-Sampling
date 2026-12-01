@@ -26,12 +26,14 @@ sys.path.insert(0, os.path.join(HERE, "..", "eval"))
 from sloeval.oracle import build_oracle, import_sim, load_callgraph, lookup_arrays  # noqa: E402
 from sloeval.spans import SERVER, own_client, read_export_table  # noqa: E402
 
-SLO_MS = 23.4
+ROOT_SERVICE = "unknown_service:wrk2api_service_pb_es_proc"
+ROUTES_SLO = {"compose_post": 23.4}
+SLO_MS = 23.4          # the default route's SLO (Social Network); --slo-json sets the routes' SLOs for another application
 
 
 def fetch(jaeger: str, t0: float, t1: float, limit: int, path: str):
     if not os.path.exists(path):
-        params = {"service": "unknown_service:wrk2api_service_pb_es_proc", "start": int(t0 * 1e6), "end": int(t1 * 1e6), "limit": limit}
+        params = {"service": ROOT_SERVICE, "start": int(t0 * 1e6), "end": int(t1 * 1e6), "limit": limit}
         raw = urllib.request.urlopen(f"{jaeger}/api/traces?" + urllib.parse.urlencode(params), timeout=900).read()
         with open(path, "wb") as f:
             f.write(raw)
@@ -67,7 +69,13 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=3000)
     ap.add_argument("--sim", default=os.path.expanduser("~/slo-budget-sim"))
     ap.add_argument("--callgraph", default=os.path.join(HERE, "..", "..", "deploy", "callgraph.json"))
+    ap.add_argument("--root-service", default="unknown_service:wrk2api_service_pb_es_proc", help="the Jaeger service of the root spans (Hotel Reservation: unknown_service:frontend_service_hotel_pb_es_proc)")
+    ap.add_argument("--slo-json", default='{"compose_post": 23.4}', help="route -> SLO ms for the own-time shares b (the over-SLO share uses the first route's)")
     a = ap.parse_args()
+    global ROOT_SERVICE, ROUTES_SLO, SLO_MS
+    ROOT_SERVICE = a.root_service
+    ROUTES_SLO = json.loads(a.slo_json)
+    SLO_MS = float(next(iter(ROUTES_SLO.values())))
     CallGraph, Calibrator = import_sim(a.sim)
     graph = load_callgraph(os.path.abspath(a.callgraph), CallGraph)
     phases = json.load(open(os.path.join(a.run, "phases.json")))
@@ -81,7 +89,7 @@ def main() -> int:
         t = fetch(a.jaeger, ph["t0"] + 3, ph["t1"], a.limit, os.path.join(a.run, f"traces-{tag}.json"))
         srv = t.kind == SERVER
         if cal is None:          # the first phase is the base: the oracle's b
-            cal = build_oracle(t, srv, graph, Calibrator, {"compose_post": SLO_MS / 1000})
+            cal = build_oracle(t, srv, graph, Calibrator, {r: ms / 1000 for r, ms in ROUTES_SLO.items()})
         _, B = lookup_arrays(t, cal)
         own = own_client(t) / 1e6
         dur = (t.end - t.start) / 1e6

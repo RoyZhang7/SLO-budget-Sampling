@@ -114,7 +114,7 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
     ok = kidx >= 0
     # a record (slobudget.reason ckpt_record: the ids, times and path bridge of an interior checkpoint of a request with a
     # kept span) is bridge data, not a kept span: counted on its own line, out of the kept set
-    is_record = np.fromiter((r == "ckpt_record" for r in kept.reason), dtype=bool, count=len(kept.reason))
+    is_record = np.fromiter((r in ("ckpt_record", "parent_record") for r in kept.reason), dtype=bool, count=len(kept.reason))
     out["export_records"] = int(is_record.sum())
     out["export_records_matched"] = int((is_record & ok).sum())
     ok &= ~is_record

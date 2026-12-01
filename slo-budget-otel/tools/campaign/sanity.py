@@ -29,6 +29,9 @@ import arrival_stats  # noqa: E402
 SLOBUDGET_ARMS = ("chosen", "threshold", "keep-parent")
 VOLUME_SCENARIOS = ("steady", "saturated", "noisy_neighbour", "cascade", "cold_start")
 VOLUME_RANGE = (0.6, 1.3)
+# the tail variants that are not capped at the collector (tail-so: uncapped; tail-rate: the stock policy's own rate limit): the
+# pre-check reports the admitted volume over the target but does not fail on it (user 2026-11-30; hot-fix on node-0 the same day)
+VOLUME_REPORT_ONLY_VARIANTS = ("tail-so", "tail-rate")
 ARRIVAL_HIT = 0.95              # a node's
 EXPORT_MIN = 0.9                # of the spans the central admitted in the load's periods
 CLOCK_STEP = 0.001              # s
@@ -185,7 +188,11 @@ def pre_check(rd: str) -> tuple[list, list]:
     if ratio is None:
         notes.append("no exporter counters from the central: the admitted volume was not checked")
     else:
-        probs += in_range(ratio, meta, "central exporter counters")
+        if meta.get("variant") in VOLUME_REPORT_ONLY_VARIANTS:
+            notes.append(f"admitted volume over the collection volume target {ratio:.3f} (central exporter counters): reported only for the "
+                         f"{meta['variant']} variant, not a problem (the tail is not capped at the collector by design)")
+        else:
+            probs += in_range(ratio, meta, "central exporter counters")
     if meta["arm"] in SLOBUDGET_ARMS:
         probs += central_checks(rd, meta)
     if meta.get("arrival_pin"):

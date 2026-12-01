@@ -34,10 +34,12 @@ import arrival_stats  # noqa: E402
 
 CONFIGS = {"A": "tracing off", "B": "SDK head sampling 12 %", "C": "record everything, our agent at 12 %",
            "D": "C with the Path Bridge off", "E": "ours, final design: C with the arrival stamp, D = 4", "F": "record everything, stock tail sampling at 12 %",
-           "G": "ours with the in-service filter on (E + SLO_FILTER=on)"}
+           "G": "ours with the in-service filter on (E + SLO_FILTER=on)",
+           "E-lean": "E with the evaluation-only attributes deleted at the central before the store (slo.*, admit_ns, arrival_ns, arrival_source, children_seen)",
+           "F-lean": "F with slo.* and admit_ns deleted at the central before the store"}
 # what our agent costs over head sampling, the stamp over the agent, our agent over tail sampling, the filter over E and over head
 # sampling; then ours (E, and G with the filter) minus tail and minus head, the paper's two differences
-DIFFS = (("C", "B"), ("E", "C"), ("C", "F"), ("G", "E"), ("G", "B"), ("E", "F"), ("E", "B"), ("G", "F"))
+DIFFS = (("C", "B"), ("E", "C"), ("C", "F"), ("G", "E"), ("G", "B"), ("E", "F"), ("E", "B"), ("G", "F"), ("E-lean", "E"), ("F-lean", "F"), ("E-lean", "F-lean"))
 MEM_GROUPS = ("agent", "central", "backend", "app")
 APP_NODES = ("node-1", "node-2", "node-3")
 SHARE_KEYS = ("kept_share", "kept_target", "filter_exported", "filter_roots", "filter_plan", "filter_outliers", "filter_other")

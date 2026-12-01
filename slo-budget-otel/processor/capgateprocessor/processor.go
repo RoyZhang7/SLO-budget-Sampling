@@ -23,6 +23,8 @@ const AttrAdmitNs = "slobudget.admit_ns"
 const (
 	attrReason   = "slobudget.reason"
 	recordReason = "ckpt_record"
+	// parentRecordReason: the record of a kept outlier's parent (slobudget parent_record, 2026-11-30), a record at record_cost too.
+	parentRecordReason = "parent_record"
 )
 
 var inf = math.Inf(1)
@@ -208,7 +210,7 @@ func (g *gate) ConsumeTraces(ctx context.Context, td ptrace.Traces) error {
 					r.Late++
 				}
 				cost, isRec := 1.0, false
-				if v, ok := span.Attributes().Get(attrReason); ok && v.AsString() == recordReason {
+				if v, ok := span.Attributes().Get(attrReason); ok && (v.AsString() == recordReason || v.AsString() == parentRecordReason) {
 					cost, isRec = g.cfg.RecordCost, true
 				}
 				if r.Units+cost > g.cap+1e-9 {

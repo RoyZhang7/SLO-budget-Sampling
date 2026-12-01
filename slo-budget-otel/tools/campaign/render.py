@@ -19,6 +19,7 @@ separate storage).
 """
 from __future__ import annotations
 
+import re
 import argparse
 import json
 import os
@@ -241,7 +242,21 @@ service:
 """
 
 
-def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: str, capgate: bool) -> str:
+def lean_processor(spec: str) -> str:
+    """The contrib attributes processor deleting the listed keys at the central, after the cap gate's count and before the batch
+    processor and the export (the store-cost comparison without the evaluation-only fields).  spec: comma-separated keys; a key
+    ending in .* deletes every key with that prefix (slo.* becomes the anchored regex of the prefix slo. followed by anything)."""
+    acts = ""
+    for k in [x.strip() for x in spec.split(",") if x.strip()]:
+        if k.endswith(".*"):
+            acts += "    - pattern: '^" + re.escape(k[:-2] + ".") + ".*'\n      action: delete\n"
+        else:
+            acts += "    - key: " + k + "\n      action: delete\n"
+    return "attributes/lean:\n  actions:\n" + acts
+
+
+def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: str, capgate: bool, cap_factor: float = 1.25, tail_policy: str = "stock",
+                   lean: str = "") -> str:
     procs, pipe = "", []
     if arm in SLOBUDGET_ARMS:
         procs += f"""slobudgetcentral:
@@ -261,7 +276,49 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
 {block(sampler_overrides(arm), 4)}"""
         pipe.append("slobudgetcentral")
     elif arm == "tail":
-        procs += f"""tail_sampling:
+        # the slow policy's threshold = the default route's SLO (SLO_MS went with the app layer on 2026-11-29; NameError fixed 2026-11-30)
+        slo_ns = int(SLOS.get(DEFAULT_ROUTE, max(SLOS.values())) * 1e6)
+        if tail_policy == "composite":
+            # 2026-11-30 (user, item 1b): the stock processor holds the rate itself: a composite policy capped at the budget in spans
+            # per second (V* per period / period), errors first, then the slow roots, then always_sample for the remaining capacity;
+            # the allocation is of the cap, the earlier policies' unused share is not carried (contrib README v0.139.0)
+            sps = v_star / 5.0
+            procs += f"""tail_sampling:
+  decision_wait: {tail_wait}
+  num_traces: 100000
+  expected_new_traces_per_sec: 600
+  decision_cache:
+    sampled_cache_size: 200000
+    non_sampled_cache_size: 200000
+  policies:
+    - name: budget
+      type: composite
+      composite:
+        max_total_spans_per_second: {sps:g}
+        policy_order: [errors, slow, fill]
+        composite_sub_policy:
+          - name: errors
+            type: status_code
+            status_code:
+              status_codes: [ERROR]
+          - name: slow
+            type: ottl_condition
+            ottl_condition:
+              error_mode: ignore
+              span:
+                - 'IsRootSpan() and (end_time_unix_nano - start_time_unix_nano) > {slo_ns}'
+          - name: fill
+            type: always_sample
+        rate_allocation:
+          - policy: errors
+            percent: 10
+          - policy: slow
+            percent: 50
+          - policy: fill
+            percent: 40
+"""
+        else:
+            procs += f"""tail_sampling:
   decision_wait: {tail_wait}
   num_traces: 100000
   expected_new_traces_per_sec: 600
@@ -278,7 +335,7 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
       ottl_condition:
         error_mode: ignore
         span:
-          - 'IsRootSpan() and (end_time_unix_nano - start_time_unix_nano) > {int(SLO_MS * 1e6)}'
+          - 'IsRootSpan() and (end_time_unix_nano - start_time_unix_nano) > {slo_ns}'
     - name: fill
       type: probabilistic
       probabilistic:
@@ -299,9 +356,12 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
   period: 5s
   phase: 400ms
   v_star: {v_star:g}
-  cap_factor: 1.25
+  cap_factor: {cap_factor:g}
 {'  record_cost: ' + format(RECORD_COST, 'g') + chr(10) if os.environ.get('CHANGE_SET') == '1' else ''}"""
         pipe.append("capgate")
+    if lean:            # after the cap gate, before the batch processor: the decisions and the gate's counts are unchanged
+        procs += lean_processor(lean)
+        pipe.append("attributes/lean")
     procs += """batch:
   send_batch_size: 512
   timeout: 200ms
@@ -452,6 +512,9 @@ def main() -> int:
     ap.add_argument("--no-capgate", action="store_true")
     ap.add_argument("--shadow", default="10.10.1.1:14317")
     ap.add_argument("--tail-wait", default="5s")
+    ap.add_argument("--tail-policy", default="stock", choices=["stock", "composite"], help="tail arm: stock = errors + slow roots + probabilistic fill at the target (OR of the policies, the cap gate cuts the rest); composite = the processor holds the budget itself (max_total_spans_per_second = V* / period; the allocation errors 10, slow 50, always_sample 40 per cent): user 2026-11-30, item 1b")
+    ap.add_argument("--cap-factor", type=float, default=1.25, help="the central's cap gate: cap = cap_factor x V* per period (a very large value keeps the admission stamp and the counters, drops nothing: user 2026-11-30, item B5)")
+    ap.add_argument("--lean", default="", help="attribute keys the central deletes after the cap gate, before the batch processor and the export (comma-separated; a key ending in .* deletes every key with that prefix); needs the contrib attributes processor in the image")
     ap.add_argument("--callgraph", default=str(pathlib.Path(__file__).resolve().parents[2] / "deploy" / "callgraph.json"))
     ap.add_argument("--ttable", help="reservoir: JSON route -> service -> seconds")
     ap.add_argument("--shares", default='{"node-1": 0.47, "node-2": 0.30, "node-3": 0.23}')
@@ -467,7 +530,7 @@ def main() -> int:
     if os.environ.get("OWN_MEASURE") == "within_service" and a.arm in SLOBUDGET_ARMS and not a.arrival:
         raise SystemExit("OWN_MEASURE=within_service needs --arrival: without the arrivals it is the handler's own time")
     agent = agent_config(a.arm, a.volume, v_star, a.seed, agent_port, json.loads(a.shares), "" if tee else a.arrival)
-    central = central_config(a.arm, a.volume, v_star, a.seed, a.tail_wait, not a.no_capgate)
+    central = central_config(a.arm, a.volume, v_star, a.seed, a.tail_wait, not a.no_capgate, a.cap_factor, a.tail_policy, a.lean)
     if a.print:
         sys.stdout.write({"agent": agent, "central": central, "tee": tee_config(a.shadow, a.arrival)}[a.print])
         return 0

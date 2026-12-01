@@ -4,6 +4,7 @@
 # 5 repeats x (100 req/s, the knee rate) x (A B C D), interleaved: rep 1 A B C D at 100, A B C D at
 # the knee, rep 2 ...  A run already `collected` is skipped, a failed one retried once (a failed try's
 # directory goes to failed/).  It stops when a configuration has lost two runs or four tries in a row
+# failed (G, E-lean and F-lean excepted: after two lost runs the config is dropped and the queue goes on).  It stops
 # failed, and before the next run when overhead/STOP is there.  However it ends, the services' env is
 # reset to the campaign's (OTEL_SAMPLE_RATIO and SLO_BUDGET_PORT unset, BRIDGE_KIND=pb).  The high rate is
 # dropped from the remaining repeats when a repeat (the second or a later one) is disturbed at it: the data stores
@@ -65,7 +66,7 @@ case "$CONFIGS" in *E*|*F*)
     export IMAGE_TAG
     other=$(python3 - "$OVD" "otelcol-slobudget:$IMAGE_TAG" <<'PY'
 import glob, json, os, sys
-for m in sorted(glob.glob(os.path.join(sys.argv[1], "[CDEFG]-r*-*", "meta.json"))):
+for m in sorted(glob.glob(os.path.join(sys.argv[1], "[CDEG]-r*-*", "meta.json")) + glob.glob(os.path.join(sys.argv[1], "E-lean-r*-*", "meta.json"))):
     if os.path.exists(os.path.join(os.path.dirname(m), "collected")) and not ((json.load(open(m)).get("images") or {}).get("collector") or "").endswith(sys.argv[2]):
         print(os.path.basename(os.path.dirname(m)), end=" ")
 PY
@@ -77,7 +78,7 @@ reset_env() {
     ws=$(kubectl get deploy,ds -o name | grep -- '-service-pb-es-ctr' | grep -v tracepressure)
     [ -n "$ws" ] || bad=" (no workloads)"
     for w in $ws; do
-        kubectl set env "$w" OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb >> "$LOG" 2>&1 || bad="$bad $w"
+        kubectl set env "$w" OTEL_SAMPLE_RATIO- SLO_BUDGET_PORT- BRIDGE_KIND=pb SLO_FILTER- SLO_ARRIVAL_PIN- >> "$LOG" 2>&1 || bad="$bad $w"
     done
     if [ -z "$bad" ]; then log "app env reset"; else log "app env NOT reset:$bad"; fi
 }
@@ -90,6 +91,7 @@ for rep in 1 2 3 4 5; do
     for rate in $RATES; do
         for cfg in $CONFIGS; do
             rd=$OVD/$cfg-r$rate-$rep
+            case "$cfg" in E-lean|F-lean) [ "$rep" -le "${LEAN_REPS:-3}" ] || continue ;; esac   # the lean configs: LEAN_REPS repeats (3)
             [ -f "$rd/collected" ] && continue
             [ -f "$OVD/STOP" ] && { log "overhead/STOP is there"; exit 1; }
             got=0
@@ -104,6 +106,10 @@ for rep in 1 2 3 4 5; do
                 mkdir -p "$OVD/failed" && mv "$rd" "$OVD/failed/$cfg-r$rate-$rep-$(date +%d%H%M%S)"    # a failed try keeps its logs
             done
             [ $got = 1 ] || lost[$cfg]=$((${lost[$cfg]:-0} + 1))
+            case "$cfg" in G|E-lean|F-lean)   # G and the lean configs never stop the queue: after two lost runs the config is dropped (user 2026-11-30)
+                if [ "${lost[$cfg]:-0}" -ge 2 ]; then CONFIGS=$(echo " $CONFIGS " | sed "s/ $cfg / /; s/^ *//; s/ *$//"); row=0; log "dropping $cfg: it has lost ${lost[$cfg]} runs; going on with $CONFIGS"; fi
+                continue ;;
+            esac
             if [ "${lost[$cfg]:-0}" -ge 2 ] || [ $row -ge 4 ]; then log "stopping: $cfg has lost ${lost[$cfg]:-0} runs, $row tries in a row failed"; exit 1; fi
         done
     done

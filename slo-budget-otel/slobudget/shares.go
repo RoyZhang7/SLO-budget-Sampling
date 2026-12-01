@@ -157,7 +157,7 @@ func (s *Sampler) decideShare(sp *Span, req *RequestState) Decision {
 		d := s.shareSpend(sp, req, 1.0, "outlier", true)
 		if d.Keep {
 			sh.spentOut[svc]++
-			if cfg.KeepParent && !sp.IsRoot {
+			if s.parentForcing() && !sp.IsRoot {
 				s.forceParent(sp)
 			}
 		}
@@ -291,7 +291,7 @@ func (s *Sampler) sharePlan(period int) {
 	for _, svc := range svcs {
 		cur[svc] = [5]float64{sh.base[svc], sh.lent[svc], sh.alloc[svc], sh.extra[svc], sh.ord[svc]}
 	}
-	roots := float64(s.keptByReason["root"])
+	roots := float64(s.keptByReason["root"] + s.keptByReason["late_root"])
 	if !sh.hasRootExp {
 		sh.rootExp, sh.hasRootExp = roots, true
 	} else {
@@ -624,8 +624,11 @@ func (s *Sampler) ChargeRecord(service string, cost float64) {
 // keeps' expected count per period comes off V* before the split, like roots and records).  The request budget still applies, and
 // a span forced by keep_parent is kept at p = 1 outside the shares too.
 func (s *Sampler) ClientPlan(sp *Span, req *RequestState) Decision {
-	if s.Cfg.KeepParent && s.forced[sp.SpanID] {
+	if s.parentForcing() && s.forced[sp.SpanID] {
 		delete(s.forced, sp.SpanID)
+		if s.Cfg.ParentRecord {
+			return s.parentRecord(sp)
+		}
 		return s.shareSpend(sp, req, 1.0, "parent", false)
 	}
 	p, ok := s.planP[sp.Service]
@@ -692,8 +695,11 @@ func (s *Sampler) clientPool(sp *Span, req *RequestState) Decision {
 	s.spansHost[sp.Host] += 1 + sp.DroppedBefore
 	s.svcHost[sp.Service] = sp.Host
 	s.spansSvc.set(sp.Service, s.spansSvcGet(sp.Service)+1+float64(sp.DroppedBefore))
-	if s.Cfg.KeepParent && s.forced[sp.SpanID] {
+	if s.parentForcing() && s.forced[sp.SpanID] {
 		delete(s.forced, sp.SpanID)
+		if s.Cfg.ParentRecord {
+			return s.parentRecord(sp)
+		}
 		return s.spend(sp, req, 1.0, "parent")
 	}
 	p, ok := s.planP[sp.Service]
