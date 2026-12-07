@@ -18,9 +18,7 @@ dst = root / "runtime/plugins/otelcol/slobudget_processor.go"
 src = (here / "slobudget_processor.go").read_text()
 # drop the `//go:build ignore` header that keeps the file out of the sdk module's own build
 if src.startswith("//go:build ignore"):
-    src = src.split("
-
-", 2)[2]
+    src = src.split("\n\n", 2)[2]
 dst.write_text(src)
 print("copied", dst)
 

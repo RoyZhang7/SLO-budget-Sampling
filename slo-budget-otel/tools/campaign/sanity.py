@@ -160,7 +160,7 @@ def summary_checks(rd: str, meta: dict) -> list:
         return ["no summary.json (evaluation did not run)"]
     s = json.load(open(sp))
     vr = s.get("vol_ratio")
-    if isinstance(vr, (int, float)):
+    if isinstance(vr, (int, float)) and meta.get("variant") not in VOLUME_REPORT_ONLY_VARIANTS:   # the full check reports only, too (user 2026-11-30 18:40; hot-fix c 2026-12-01)
         probs += in_range(vr, meta, "evaluation")
     sh = s.get("shadow_spans")
     exp = 23 * meta["rps"] * meta["dur_s"]

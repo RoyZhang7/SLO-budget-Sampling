@@ -1,5 +1,6 @@
-# Vendored unchanged from RCAEval (https://github.com/phamquiluan/RCAEval, commit a30feeb, MIT,
-# see LICENSE): RCAEval/e2e/tracerca.py.
+# Vendored from RCAEval (https://github.com/phamquiluan/RCAEval, commit a30feeb, MIT, see LICENSE):
+# RCAEval/e2e/tracerca.py.  One change, marked `slobudget`, in the ranking: undefined scores are dropped
+# before the sort; tests/test_rca.py checks it.
 # refactor from https://github.com/IntelligentDDS/MicroRank
 import os
 import sys
@@ -84,15 +85,12 @@ def tracerca(data, inject_time=None, dataset=None, **kwargs):
         ji_dict[op] = 2 * support_dict[op] * confidence_dict[op] / (support_dict[op] + confidence_dict[op])
 
     # 3. MICROSERVICE RANKING
-    # rank by ji 
-    sorted_ji = sorted(ji_dict.items(), key=lambda x: x[1], reverse=True)
-    
-    ranks = []
-    for op, ji in sorted_ji:
-        # ignore ji nan 
-        if np.isnan(ji):
-            continue
-        ranks.append(op)
+    # rank by ji.  slobudget: drop undefined scores (ji NaN: an operation with no abnormal span, incl. one whose normal
+    # std is undefined) BEFORE sorting; with a NaN in the list the sort can misorder the defined scores, since NaN
+    # compares False both ways.  The sort is stable, so equal scores keep their first-appearance order.
+    sorted_ji = sorted([(op, ji) for op, ji in ji_dict.items() if not np.isnan(ji)], key=lambda x: x[1], reverse=True)
+
+    ranks = [op for op, ji in sorted_ji]
 
     # print(top_list, score_list)
     return {

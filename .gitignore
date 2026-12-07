@@ -1,0 +1,2 @@
+# Analysis, collection and campaign outputs stay on disk, not in git (code, config, README and runbooks only).
+/results/

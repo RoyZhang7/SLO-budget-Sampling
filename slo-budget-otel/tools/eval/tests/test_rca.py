@@ -250,3 +250,35 @@ def test_a_method_that_cannot_rank_is_recorded_as_a_miss():
     out = rca.evaluate_run(meta, t, kidx, None, variants=("true",))
     r = out["variants"]["true"]["tracerca"]
     assert r["rank"] is None and r["rr"] == 0.0 and "error" in r
+
+
+def _tracerca_frame(fault_rows):
+    """normal period: four rows per operation a_op, b_op, c_op (mean 1.0 ms, std 0.08 ms); fault period: fault_rows
+    [(operation service, duration us)] in this start order, after inject_time 1_000_000 us"""
+    rows, ts = [], 0
+    for svc in ("a", "b", "c"):
+        for d in (1000, 1100, 900, 1000):
+            rows.append((svc, ts, d))
+            ts += 2000
+    ts = 1_000_000
+    for svc, d in fault_rows:
+        rows.append((svc, ts, d))
+        ts += 10_000
+    return pd.DataFrame({"traceID": [str(i) for i in range(len(rows))], "spanID": [str(i) for i in range(len(rows))],
+                         "parentSpanID": [None] * len(rows), "serviceName": [r[0] for r in rows],
+                         "methodName": [np.nan] * len(rows), "operationName": ["op"] * len(rows),
+                         "startTime": [r[1] for r in rows], "duration": [r[2] for r in rows]})
+
+
+def test_tracerca_ranks_defined_scores_in_order_when_an_operation_has_no_abnormal_span():
+    from rcaeval.tracerca import tracerca
+    # a: 1 of 2 fault spans abnormal (ji 0.5); b: none abnormal (ji 0/0, undefined); c: 1 of 1 abnormal (ji 0.667).
+    # Sorting with b's NaN still in the list left a above c (NaN compares False both ways, so the list looked sorted).
+    df = _tracerca_frame([("a", 5000), ("a", 1000), ("b", 1000), ("c", 5000)])
+    assert tracerca(df, inject_time=1_000_000)["ranks"] == ["c_op", "a_op"]
+
+
+def test_tracerca_keeps_first_appearance_order_for_equal_scores():
+    from rcaeval.tracerca import tracerca
+    df = _tracerca_frame([("b", 5000), ("a", 5000), ("c", 1000)])
+    assert tracerca(df, inject_time=1_000_000)["ranks"] == ["b_op", "a_op"]

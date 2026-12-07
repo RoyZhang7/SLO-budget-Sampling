@@ -256,7 +256,7 @@ def lean_processor(spec: str) -> str:
 
 
 def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: str, capgate: bool, cap_factor: float = 1.25, tail_policy: str = "stock",
-                   lean: str = "") -> str:
+                   lean: str = "", tail_sps_factor: float = 1.0, tail_alloc: str = "10,50,40") -> str:
     procs, pipe = "", []
     if arm in SLOBUDGET_ARMS:
         procs += f"""slobudgetcentral:
@@ -282,7 +282,10 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
             # 2026-11-30 (user, item 1b): the stock processor holds the rate itself: a composite policy capped at the budget in spans
             # per second (V* per period / period), errors first, then the slow roots, then always_sample for the remaining capacity;
             # the allocation is of the cap, the earlier policies' unused share is not carried (contrib README v0.139.0)
-            sps = v_star / 5.0
+            sps = tail_sps_factor * v_star / 5.0          # tail-rate2 (user 2026-12-01): the cap as a factor over the budget, 1 = the budget
+            e_pct, s_pct, f_pct = (int(x) for x in tail_alloc.split(","))   # errors, slow, fill: percent of the cap
+            if e_pct + s_pct + f_pct != 100:
+                raise SystemExit("--tail-alloc: the three percents must sum to 100")
             procs += f"""tail_sampling:
   decision_wait: {tail_wait}
   num_traces: 100000
@@ -311,11 +314,11 @@ def central_config(arm: str, frac: float, v_star: float, seed: int, tail_wait: s
             type: always_sample
         rate_allocation:
           - policy: errors
-            percent: 10
+            percent: {e_pct}
           - policy: slow
-            percent: 50
+            percent: {s_pct}
           - policy: fill
-            percent: 40
+            percent: {f_pct}
 """
         else:
             procs += f"""tail_sampling:
@@ -512,6 +515,8 @@ def main() -> int:
     ap.add_argument("--no-capgate", action="store_true")
     ap.add_argument("--shadow", default="10.10.1.1:14317")
     ap.add_argument("--tail-wait", default="5s")
+    ap.add_argument("--tail-sps-factor", type=float, default=1.0, help="tail arm, composite policy: max_total_spans_per_second = factor x V* / period (1 = the budget, variant tail-rate; variant tail-rate2, user 2026-12-01)")
+    ap.add_argument("--tail-alloc", default="10,50,40", help="tail arm, composite policy: rate_allocation percents errors,slow,fill of the cap, sum 100 (10,50,40 = variant tail-rate)")
     ap.add_argument("--tail-policy", default="stock", choices=["stock", "composite"], help="tail arm: stock = errors + slow roots + probabilistic fill at the target (OR of the policies, the cap gate cuts the rest); composite = the processor holds the budget itself (max_total_spans_per_second = V* / period; the allocation errors 10, slow 50, always_sample 40 per cent): user 2026-11-30, item 1b")
     ap.add_argument("--cap-factor", type=float, default=1.25, help="the central's cap gate: cap = cap_factor x V* per period (a very large value keeps the admission stamp and the counters, drops nothing: user 2026-11-30, item B5)")
     ap.add_argument("--lean", default="", help="attribute keys the central deletes after the cap gate, before the batch processor and the export (comma-separated; a key ending in .* deletes every key with that prefix); needs the contrib attributes processor in the image")
@@ -530,7 +535,8 @@ def main() -> int:
     if os.environ.get("OWN_MEASURE") == "within_service" and a.arm in SLOBUDGET_ARMS and not a.arrival:
         raise SystemExit("OWN_MEASURE=within_service needs --arrival: without the arrivals it is the handler's own time")
     agent = agent_config(a.arm, a.volume, v_star, a.seed, agent_port, json.loads(a.shares), "" if tee else a.arrival)
-    central = central_config(a.arm, a.volume, v_star, a.seed, a.tail_wait, not a.no_capgate, a.cap_factor, a.tail_policy, a.lean)
+    central = central_config(a.arm, a.volume, v_star, a.seed, a.tail_wait, not a.no_capgate, a.cap_factor, a.tail_policy, a.lean,
+                             tail_sps_factor=a.tail_sps_factor, tail_alloc=a.tail_alloc)
     if a.print:
         sys.stdout.write({"agent": agent, "central": central, "tee": tee_config(a.shadow, a.arrival)}[a.print])
         return 0

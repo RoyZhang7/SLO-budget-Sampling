@@ -233,8 +233,8 @@ def compute(meta: dict, t: SpanTable, kept: KeptSet, kidx: np.ndarray, cal, stat
             per = int(h["period"])
             if per * P >= t0 + P - 1e-6 and (per + 1) * P <= t1 + 1e-6 and "cap_dropped_outliers" in h:
                 have_kinds = True
-                for k in kinds:
-                    kinds[k] += int(h.get(k, 0))
+                for kk in kinds:            # not k: the per-span period index of the spans is k
+                    kinds[kk] += int(h.get(kk, 0))
         if have_kinds:
             out["cap_dropped_by_kind"] = kinds
         if gw:

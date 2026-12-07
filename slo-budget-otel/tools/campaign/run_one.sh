@@ -165,6 +165,8 @@ NT=""; [ "$TEE" = 1 ] || NT="--no-tee"
 [ "${CAPGATE:-1}" = 1 ] || NT="$NT --no-capgate"
 [ -z "${CAP_FACTOR:-}" ] || NT="$NT --cap-factor $CAP_FACTOR"   # B5 (2026-11-30): CAP_FACTOR=1000 = the gate stamps and counts only
 [ -z "${TAIL_POLICY:-}" ] || NT="$NT --tail-policy $TAIL_POLICY"   # item 1b (2026-11-30): composite = the stock tail processor holds the budget itself
+[ -z "${TAIL_SPS_FACTOR:-}" ] || NT="$NT --tail-sps-factor $TAIL_SPS_FACTOR"   # tail-rate2 (2026-12-01): the composite cap as a factor over the budget
+[ -z "${TAIL_ALLOC:-}" ] || NT="$NT --tail-alloc $TAIL_ALLOC"   # tail-rate2: errors,slow,fill percents of the cap
 ARR=""; [ "$ARRIVAL" = 1 ] && ARR="--arrival $ARRIVAL_PIN${ARRIVAL_SLOTS:+ --arrival-slots $ARRIVAL_SLOTS}"
 # shellcheck disable=SC2086
 python3 "$MOD/tools/campaign/render.py" --arm "$ARM" --volume "$VOL" --seed "$SEED" --image "$IMG" $NT $TT $ARR \
@@ -324,6 +326,7 @@ meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scen
         "threshold_classes": "pooled over classes (route|any): the central reads no class attribute",
         "placement_nodes": {k: sorted(v) for k, v in placement_nodes.items()},
         "arm_params": {"head_r": $VOL, "tail_p": $VOL, "tail_decision_wait_s": float("$TAIL_WAIT".rstrip("s")),
+                       "tail_policy": "${TAIL_POLICY:-stock}", "tail_sps_factor": float("${TAIL_SPS_FACTOR:-1}"), "tail_alloc": "${TAIL_ALLOC:-10,50,40}",
                        "reservoir_shares": json.loads('$RESERVOIR_SHARES')},
         "images": images, "tee": $TEE == 1, "agent_restarts": "$RESTARTS".split(),
         "rps": $RPS, "dur_s": $DUR,
