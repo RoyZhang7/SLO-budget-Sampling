@@ -23,6 +23,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import otlpsize
+
 SERVER, CLIENT = 2, 3
 _KIND = {"SPAN_KIND_SERVER": SERVER, "SPAN_KIND_CLIENT": CLIENT, "server": SERVER, "client": CLIENT,
          "SPAN_KIND_INTERNAL": 1, "SPAN_KIND_PRODUCER": 4, "SPAN_KIND_CONSUMER": 5}
@@ -137,6 +139,14 @@ class SpanTable:
     own: np.ndarray = field(default=None, repr=False)         # ns: duration minus the union of direct children
     is_root: np.ndarray = field(default=None, repr=False)
     missing_parent: int = 0
+    # bytes accounting (shadow only): the span's OTLP entry as the SDK sent it, the same span reduced to a record (reason mark
+    # included, before the cap gate's stamp), the resource/scope framing of its export line, and the low 64 bits of its trace id
+    nbytes: np.ndarray = field(default=None, repr=False)      # int32
+    rec_nbytes: np.ndarray = field(default=None, repr=False)  # int32
+    frame: np.ndarray = field(default=None, repr=False)       # int32
+    line: np.ndarray = field(default=None, repr=False)        # int32: the SDK batch it came in: one ScopeSpans block of a shadow
+                                                              # line (with one resource and one scope per line, the line)
+    tid64: np.ndarray = field(default=None, repr=False)       # uint64
 
     @property
     def n(self) -> int:
@@ -241,6 +251,8 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
     kind, err, bdepth = bytearray(), bytearray(), array("h")
     svc, cls, route, nm = array("i"), array("i"), array("i"), array("i")
     arrival, ebpf, rhost = array("q"), bytearray(), array("h")
+    nbytes, rec_nbytes, frame, tid64, lineno = array("i"), array("i"), array("i"), array("Q"), array("i")
+    nblock = 0
     svcs, clss, routes, traces, nms, hosts = _Codes(), _Codes(), _Codes(), _Codes(), _Codes(), _Codes()
     seen: set[int] = set()
     dups = lines = 0
@@ -256,7 +268,10 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
                 if a.get("key") == "service.name":
                     sname = (a.get("value") or {}).get("stringValue", sname)
             sc = svcs.code(norm_service(sname))
+            rfr = otlpsize.resource_framing(rs)
             for ss in rs.get("scopeSpans") or rs.get("instrumentationLibrarySpans") or ():
+                fr = rfr + otlpsize.scope_framing(ss)        # a held span's framing; a batch's (one resource per scope block)
+                nblock += 1
                 for sp in ss.get("spans") or ():
                     s_id = _id64(sp.get("spanId", ""))
                     if s_id in seen:
@@ -301,6 +316,11 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
                     arrival.append(at)
                     ebpf.append(by_program)
                     rhost.append(hosts.code(host))
+                    nbytes.append(otlpsize.span_entry_otlp(sp))
+                    rec_nbytes.append(otlpsize.record_entry_otlp(sp))
+                    frame.append(fr)
+                    lineno.append(nblock - 1)
+                    tid64.append(_id64(sp.get("traceId", "")[-16:]))
     t = SpanTable(
         sid=np.frombuffer(sid, dtype=np.uint64).copy() if len(sid) else np.zeros(0, np.uint64),
         pid=np.frombuffer(pid, dtype=np.uint64).copy() if len(pid) else np.zeros(0, np.uint64),
@@ -318,7 +338,12 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
         arrival=np.frombuffer(arrival, dtype=np.int64).copy() if len(arrival) else np.zeros(0, np.int64),
         arr_ebpf=np.frombuffer(bytes(ebpf), dtype=np.uint8).astype(bool),
         rhost=np.frombuffer(rhost, dtype=np.int16).copy() if len(rhost) else np.zeros(0, np.int16), hosts=hosts.names,
-        name=np.frombuffer(nm, dtype=np.int32).copy() if len(nm) else np.zeros(0, np.int32), names=nms.names)
+        name=np.frombuffer(nm, dtype=np.int32).copy() if len(nm) else np.zeros(0, np.int32), names=nms.names,
+        nbytes=np.frombuffer(nbytes, dtype=np.int32).copy() if len(nbytes) else np.zeros(0, np.int32),
+        rec_nbytes=np.frombuffer(rec_nbytes, dtype=np.int32).copy() if len(rec_nbytes) else np.zeros(0, np.int32),
+        frame=np.frombuffer(frame, dtype=np.int32).copy() if len(frame) else np.zeros(0, np.int32),
+        tid64=np.frombuffer(tid64, dtype=np.uint64).copy() if len(tid64) else np.zeros(0, np.uint64),
+        line=np.frombuffer(lineno, dtype=np.int32).copy() if len(lineno) else np.zeros(0, np.int32))
     return t.finish()
 
 
@@ -403,6 +428,7 @@ class KeptSet:
     traces: int
     synthetic_skipped: int = 0
     duplicates: int = 0
+    nbytes: np.ndarray = None  # int32: the kept entry's OTLP size as the cap gate counted it (its admit_ns stamp included)
 
 
 def _iter_export_traces(path: str):
@@ -439,6 +465,7 @@ def _iter_export_traces(path: str):
 def read_export(path: str) -> KeptSet:
     sid, admit, end_us = array("Q"), array("q"), array("q")
     p = array("d")
+    nb = array("i")
     reason: list[str] = []
     service: list[str] = []
     seen: set[int] = set()
@@ -470,13 +497,15 @@ def read_export(path: str) -> KeptSet:
             reason.append(str(tags.get("slobudget.reason") or ""))
             service.append(norm_service((procs.get(s.get("processID")) or {}).get("serviceName", "?")))
             end_us.append(int(s.get("startTime", 0)) + int(s.get("duration", 0)))
+            nb.append(otlpsize.span_entry_jaeger(s))
     return KeptSet(
         sid=np.frombuffer(sid, dtype=np.uint64).copy() if len(sid) else np.zeros(0, np.uint64),
         p=np.frombuffer(p, dtype=np.float64).copy() if len(p) else np.zeros(0),
         admit=np.frombuffer(admit, dtype=np.int64).copy() if len(admit) else np.zeros(0, np.int64),
         reason=reason, service=service,
         end_us=np.frombuffer(end_us, dtype=np.int64).copy() if len(end_us) else np.zeros(0, np.int64),
-        traces=traces, synthetic_skipped=synth, duplicates=dups)
+        traces=traces, synthetic_skipped=synth, duplicates=dups,
+        nbytes=np.frombuffer(nb, dtype=np.int32).copy() if len(nb) else np.zeros(0, np.int32))
 
 
 def join(shadow: SpanTable, kept: KeptSet):

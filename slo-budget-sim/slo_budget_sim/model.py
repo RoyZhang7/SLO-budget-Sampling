@@ -28,6 +28,13 @@ class Span:
     kind: str = "server"     # server (the handler's span) | client (the caller's view of a call: the plan alone, never an outlier)
     interior: bool = False   # the span has children in the full trace (the SDK's _d mark): a record candidate even when an in-service
                              # filter dropped its children (then `children` is empty in the filtered corpus)
+    # bytes accounting (corpora with wire sizes, Corpus.wire_sizes): nbytes is then the bytes the cap gate counts for the span kept
+    # in full with reason plan (its entry, the agent's stamps, the gate's admit_ns and, for a span that leaves alone, its resource
+    # and scope); rec_nbytes the same for the span reduced to a record (reason ckpt_record); a span that stays in its SDK batch
+    # (batch >= 0, a client span) shares that batch's framing `frame` with the other kept entries of the batch
+    rec_nbytes: float = 0.0
+    batch: int = -1
+    frame: int = 0
 
     @property
     def end(self) -> float:
@@ -36,6 +43,17 @@ class Span:
     @property
     def is_root(self) -> bool:
         return self.parent_idx < 0
+
+
+RECORD_REASONS = ("ckpt_record", "parent_record", "root_record")
+
+
+def entry_bytes(span: Span, reason: str) -> float:
+    """The bytes the cap gate counts for `span` kept with `reason` (a wire-size corpus), without its batch's framing (Span.frame,
+    paid by the first kept entry of the batch): the reason mark's length is the only part that varies with the reason."""
+    if reason in RECORD_REASONS:
+        return span.rec_nbytes + len(reason) - len("ckpt_record")
+    return span.nbytes + len(reason) - len("plan")
 
 
 @dataclass
@@ -125,6 +143,7 @@ class Corpus:
     meta: dict = field(default_factory=dict)
     # an in-service filter's count records: period -> [(service, host, dropped)], handed to the sampler at that period's end
     count_records: dict[int, list[tuple[str, str, int]]] = field(default_factory=dict)
+    wire_sizes: bool = False                # the spans carry wire sizes (nbytes, rec_nbytes, batch, frame): see entry_bytes
 
     @property
     def t_end(self) -> float:

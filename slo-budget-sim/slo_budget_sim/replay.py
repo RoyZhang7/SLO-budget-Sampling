@@ -15,6 +15,12 @@ Volume is counted in span units.  A full span costs 1; a compact root record
 (reason "root_record", emitted by the record root policy) costs
 `sampler.record_cost` spans and the same fraction of the span's bytes.  The cap
 and the volume fed back to the sampler are in these units.
+
+Bytes: on a corpus with wire sizes (Corpus.wire_sizes) every admitted entry
+carries the bytes the cap gate counts for it (model.entry_bytes, and its SDK
+batch's framing on the batch's first admitted entry), per period and per entry
+(RunResult.kept_bytes).  A sampler with unit "bytes" is charged in those bytes:
+then V*, the cap and the volume fed back are in bytes.
 """
 from __future__ import annotations
 
@@ -23,7 +29,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .model import Corpus
+from .model import Corpus, entry_bytes
 from .sampler import RequestState, RunContext, Sampler
 from .ttable import Calibrator
 
@@ -40,6 +46,7 @@ class PeriodStats:
     cost_pre: float = 0.0    # the same, in span units
     cost_post: float = 0.0
     bytes_post: float = 0.0
+    bytes_pre: float = 0.0
     cap: float = 0.0
     dropped: dict = field(default_factory=dict)
 
@@ -62,6 +69,8 @@ class RunResult:
     drop_reason: list[str] = field(default_factory=list)    # per span: why it was not kept ("" when kept)
     diagnostics: list[dict] = field(default_factory=list)
     elapsed_s: float = 0.0
+    kept_bytes: np.ndarray = field(default_factory=lambda: np.zeros(0))     # per kept entry: its bytes (see the module docstring)
+    unit: str = "span"                                                      # the unit of V*, the cap and the costs
 
     @property
     def kept_mask(self) -> np.ndarray:
@@ -94,6 +103,11 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
     period_len, t0 = corpus.period, corpus.t0
     record_cost = float(getattr(sampler, "record_cost", 0.1))
     ckpt_cost = float(getattr(sampler, "ckpt_record_cost", 0.0))     # a checkpoint record (records interior_kept)
+    wire = bool(getattr(corpus, "wire_sizes", False))
+    unit = getattr(sampler, "unit", "span")
+    if unit == "bytes" and not wire:
+        raise ValueError("a sampler in bytes needs a corpus with wire sizes")
+    paid: set[int] = set()              # wire: the SDK batches whose framing an admitted entry carried
 
     events = []
     for s in spans:
@@ -112,6 +126,7 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
     kept_period: list[int] = []
     kept_time: list[float] = []
     kept_cost: list[float] = []
+    kept_bytes: list[float] = []
     drop_reason: list[str] = [""] * len(spans)
     periods: list[PeriodStats] = []
 
@@ -119,7 +134,7 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
     st = PeriodStats(0, t0, t0 + period_len, cap=cap)
     cost_in_period = 0.0
 
-    def record(idx: int, p: float, reason: str, per: int, when: float, cost: float) -> None:
+    def record(idx: int, p: float, reason: str, per: int, when: float, cost: float, nb: float) -> None:
         nonlocal cost_in_period
         if reason not in ("ckpt_record", "parent_record"):          # a record is bridge data, not a kept span
             kept_flag[idx] = 1
@@ -129,20 +144,34 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
         kept_period.append(per)
         kept_time.append(when)
         kept_cost.append(cost)
+        kept_bytes.append(nb)
         cost_in_period += cost
         st.kept_post += 1
         st.cost_post += cost
-        st.bytes_post += spans[idx].nbytes * cost
+        st.bytes_post += nb
 
     def admit(idx: int, p: float, reason: str, per: int, when: float) -> None:
         cost = record_cost if reason == "root_record" else (ckpt_cost if reason in ("ckpt_record", "parent_record") else 1.0)
+        s = spans[idx]
+        if wire:
+            nb = entry_bytes(s, reason)
+            first = s.batch >= 0 and s.batch not in paid
+            if first:
+                nb += s.frame
+        else:
+            nb, first = s.nbytes * cost, False
+        if unit == "bytes":
+            cost = nb
         st.kept_pre += 1
         st.cost_pre += cost
-        if cost_in_period + cost > cap + 1e-9:          # the collector admits at most `cap` span units per period
+        st.bytes_pre += nb
+        if cost_in_period + cost > cap + 1e-9:          # the collector admits at most `cap` span units (bytes) per period
             st.dropped["cap"] = st.dropped.get("cap", 0) + 1
             drop_reason[idx] = "cap:" + reason       # what the span would have been kept for
         else:
-            record(idx, p, reason, per, when, cost)
+            record(idx, p, reason, per, when, cost, nb)
+            if first:
+                paid.add(s.batch)
             if reason not in ("ckpt_record", "parent_record"):          # the full span of a record stays dropped
                 drop_reason[idx] = ""
 
@@ -226,4 +255,5 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
         kept_period=np.asarray(kept_period, dtype=np.int64), kept_time=np.asarray(kept_time, dtype=float),
         kept_holes=holes, kept_cost=np.asarray(kept_cost, dtype=float), periods=periods,
         drop_reason=drop_reason, diagnostics=sampler.diagnostics(), elapsed_s=time.perf_counter() - t_wall,
+        kept_bytes=np.asarray(kept_bytes, dtype=float), unit=unit,
     )

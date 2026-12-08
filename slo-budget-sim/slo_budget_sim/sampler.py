@@ -91,7 +91,7 @@ import math
 import random
 from dataclasses import dataclass
 
-from .model import Corpus, Span
+from .model import Corpus, Span, entry_bytes
 from .ttable import PRIORS, Calibrator
 
 ROOT_POLICIES = ("pin", "on_demand", "record", "plan")
@@ -324,6 +324,13 @@ class BudgetConfig:
     b_max: float = 64.0
     rate_ewma: float = 0.5          # smoothing of expected requests / counts
     ordinary_floor: float = 0.05    # ordinary spend never below this fraction of B (of V* when unbounded)
+    # bytes accounting (2026-12-07, per-service budget only): unit bytes charges every keep its wire bytes (model.entry_bytes, plus
+    # its SDK batch's framing for the first kept entry of the batch) and takes V* and the cap in bytes: the shares, the outlier
+    # demand and the cut, the ordinary allowance and rate (bytes kept over bytes seen), the records, the roots and the client spans
+    # off V*, the request budget B and the volume split's weights are all in bytes; the counts that stay counts (N_need's share of
+    # V*, B's start and bounds, the lender's floor borrow_floor) are converted at span_bytes bytes per span
+    unit: str = "span"              # span | bytes
+    span_bytes: float = 565.0       # bytes per span unit (today's 12 % budget: 780 kB per 5-s period over 1380 span units)
 
     def __post_init__(self) -> None:
         if self.table is not None:
@@ -401,6 +408,11 @@ class BudgetConfig:
             raise ValueError("borrow_floor_frac must be in [0, 1)")
         if self.borrow_floor < 0 or self.borrow_periods < 1:
             raise ValueError("borrow_floor must be >= 0 and borrow_periods >= 1")
+        if self.unit not in ("span", "bytes"):
+            raise ValueError(f"unknown unit {self.unit}; span or bytes")
+        if self.unit == "bytes" and (self.budget_split == "pool" or self.filter_on or self.escalation != "none" or self.span_bytes <= 0):
+            raise ValueError("unit bytes needs the per-service budget (budget_split != pool), no in-service filter, no escalation "
+                             "(its keeps go through the host pools in span units) and span_bytes > 0")
 
 
 def _growth(rule: str):
@@ -444,20 +456,26 @@ class BudgetSampler(Sampler):
             raise ValueError("the oracle table is on another own_measure")
         self.record_cost = cfg.record_cost
         self.ckpt_record_cost = cfg.ckpt_record_cost
+        self.unit = cfg.unit
+        self._ub = cfg.unit == "bytes"
+        self._per_span = cfg.span_bytes if self._ub else 1.0       # bytes (or units) per span: converts the counts of a span unit
+        if self._ub and not getattr(corpus, "wire_sizes", False):
+            raise ValueError("unit bytes needs a corpus with wire sizes")
+        self._paid: set[int] = set()                    # bytes: the SDK batches whose framing a kept entry already paid
         self._flag_reasons = ({"outlier", "escalate", "parent", "credit", "reserve"} if cfg.root_flag_on == "outlier"
                               else {"outlier", "escalate", "parent", "credit", "reserve", "plan"})
         n_svc = max(1, len(corpus.services()))
         if cfg.unbounded or (cfg.n_need_mode == "fixed" and math.isinf(cfg.n_need)):
             self.n_need = math.inf
         elif cfg.n_need_mode == "relative":
-            self.n_need = float(max(cfg.n_min, math.floor(cfg.n_need_frac * ctx.v_star / n_svc)))
+            self.n_need = float(max(cfg.n_min, math.floor(cfg.n_need_frac * ctx.v_star / self._per_span / n_svc)))
         else:
             self.n_need = float(cfg.n_need)
         self.hosts = list(corpus.hosts)
         self.skew = corpus.host_skew
         self.slo = corpus.routes_slo
         self.spans = corpus.spans
-        self.B = cfg.initial_budget
+        self.B = cfg.initial_budget * self._per_span
         self.R_exp: float | None = None
         self.out_exp: float = 0.0
         self.N_exp: dict[str, float] = {}
@@ -506,6 +524,8 @@ class BudgetSampler(Sampler):
         self._kept_by_reason: dict[str, int] = {}
         self._debt: dict[str, int] = {}
         self._cli_kept = 0                           # client spans kept outside the shares this period (off V* before the split)
+        self._kept_b: dict[str, float] = {}          # bytes: the bytes kept per reason this period (roots, parents off V*)
+        self._bytes_svc: dict[str, float] = {}       # bytes: the bytes seen per service (the volume split's weights)
 
     def _set_pools(self) -> None:
         """Split each host's per-period pool into the main pool and the credit /
@@ -668,6 +688,7 @@ class BudgetSampler(Sampler):
         """Pinned root: kept at p = 1, outside the request budget and the host pool (late_root: the same, reason late_root)."""
         self._kept_total += 1
         self._kept_by_reason[reason] = self._kept_by_reason.get(reason, 0) + 1
+        self._pay(span, reason, self._price(span, reason))
         self._observe(span, 1.0, "root")
         return True, 1.0, reason
 
@@ -678,6 +699,7 @@ class BudgetSampler(Sampler):
         if pol == "pin":
             return self._keep_root(span)
         self._spans_svc[span.service] = self._spans_svc.get(span.service, 0) + 1    # the root service gets a plan rate
+        self._seen_bytes(span, 1)
         if pol in ("on_demand", "record") and req.flag:
             return self._keep_root(span)
         keep, p, reason = self._decide_span(span, req)
@@ -718,7 +740,8 @@ class BudgetSampler(Sampler):
         """parent_record: the forced parent of a kept outlier leaves as a record (what the agent's makeRecord keeps: ids, times,
         kind, name, status) at ckpt_record_cost, charged as the checkpoint records are (record_charge); it is neither a calibration
         sample nor a flag, and it does not count in kept_total (as a ckpt_record)."""
-        c = self.cfg.ckpt_record_cost
+        c = self._price(span, "parent_record") if self._ub else self.cfg.ckpt_record_cost
+        self._pay(span, "parent_record", c)
         self._kept_by_reason["parent_record"] = self._kept_by_reason.get("parent_record", 0) + 1
         if self.cfg.budget_split != "pool":
             if self.cfg.record_charge == "service":
@@ -785,6 +808,27 @@ class BudgetSampler(Sampler):
             return False, p, "plan_coin"
         return self._spend(span, req, p, "plan")
 
+    # -- bytes accounting ----------------------------------------------------------------------------------------------------
+    def _price(self, span: Span, reason: str) -> float:
+        """A keep's charge: 1 span unit, or (unit bytes) its wire bytes with its batch's framing when no kept entry of the batch
+        paid it yet (_pay marks it paid once the keep is certain)."""
+        if not self._ub:
+            return 1.0
+        b = entry_bytes(span, reason)
+        if span.batch >= 0 and span.batch not in self._paid:
+            b += span.frame
+        return b
+
+    def _pay(self, span: Span, reason: str, c: float) -> None:
+        if self._ub:
+            if span.batch >= 0:
+                self._paid.add(span.batch)
+            self._kept_b[reason] = self._kept_b.get(reason, 0.0) + c
+
+    def _seen_bytes(self, span: Span, n: int) -> None:
+        if self._ub and n:
+            self._bytes_svc[span.service] = self._bytes_svc.get(span.service, 0.0) + n * entry_bytes(span, "plan")
+
     # -- the per-service budget -----------------------------------------------------------------------------------------------
     def _share_init(self) -> None:
         svcs = list(self.ctx.corpus.services())
@@ -804,6 +848,7 @@ class BudgetSampler(Sampler):
         self._sh_r_exp: dict[str, float] = {}           # records: EWMA of each service's record cost per period
         self._sh_par_exp: float | None = None           # keep_parent: EWMA of the forced parents kept per period (off V*)
         self._sh_cli_exp: float | None = None           # EWMA of the client keeps per period (outside the shares, off V*)
+        self._sh_nb_exp: dict[str, float] = {}          # bytes: EWMA of the bytes seen per service (the volume split's weights)
         self._sh_reset()
 
     def _sh_reset(self) -> None:
@@ -819,18 +864,20 @@ class BudgetSampler(Sampler):
     def _share_spend(self, span: Span, req: RequestState, p: float, reason: str, charge: bool = True) -> tuple[bool, float, str]:
         """A keep under the per-service budget: the request budget as today, then the bookkeeping of _account; `charge`
         False keeps the span outside the shares (a forced parent)."""
+        c = self._price(span, reason)
         if self.cfg.budget_scope == "local":
             b = req.budget_by_host.get(span.host, req.budget0)
             if b <= 0:
                 return False, p, "budget"
-            req.budget_by_host[span.host] = b - 1
+            req.budget_by_host[span.host] = b - c
         else:
             if req.budget <= 0:
                 return False, p, "budget"
-            req.budget -= 1
+            req.budget -= c
         svc = span.service
         if charge:
-            self._sh_spent[svc] = self._sh_spent.get(svc, 0) + 1
+            self._sh_spent[svc] = self._sh_spent.get(svc, 0) + c
+        self._pay(span, reason, c)
         return self._account(span, req, p, reason)
 
     def _decide_share(self, span: Span, req: RequestState) -> tuple[bool, float, str]:
@@ -840,15 +887,16 @@ class BudgetSampler(Sampler):
         own = self._sh_base.get(svc, 0.0) - self._sh_lent.get(svc, 0.0)
         spent = self._sh_spent.get(svc, 0)
         if span.dropped_before:            # an in-service filter's dropped ordinary spans: seen by the service (the ordinary rate's denominator)
-            self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + span.dropped_before
+            self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + span.dropped_before * (entry_bytes(span, "plan") if self._ub else 1)
         outlier, miss = self._outlier_test(span)
         if outlier:
+            c = self._price(span, "outlier")
             self._ndet[svc] = self._ndet.get(svc, 0) + 1
-            self._sh_dem[svc] = self._sh_dem.get(svc, 0) + 1
+            self._sh_dem[svc] = self._sh_dem.get(svc, 0) + c
             if not span.status_ok:
-                self._sh_err[svc] = self._sh_err.get(svc, 0) + 1
+                self._sh_err[svc] = self._sh_err.get(svc, 0) + c
             else:
-                self._sh_miss.setdefault(svc, []).append(miss)
+                self._sh_miss.setdefault(svc, []).append((miss, c) if self._ub else miss)
                 if miss < self._sh_cut.get(svc, 0.0):
                     return False, 0.0, "cutoff"
             floor = cfg.borrow_floor_frac * self._sh_base.get(svc, 0.0)
@@ -857,11 +905,12 @@ class BudgetSampler(Sampler):
                 return False, 0.0, "share"
             keep, p, reason = self._share_spend(span, req, 1.0, "outlier")
             if keep:
-                self._sh_spent_out[svc] = self._sh_spent_out.get(svc, 0) + 1
+                self._sh_spent_out[svc] = self._sh_spent_out.get(svc, 0) + c
                 if (cfg.keep_parent or cfg.parent_record) and span.parent_idx >= 0:
                     self._force_parent(span)
             return keep, p, reason
-        self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + 1
+        c = self._price(span, "plan")
+        self._sh_seen_ord[svc] = self._sh_seen_ord.get(svc, 0) + c
         p = self._plan_p.get(svc, cfg.initial_plan_p)
         if cfg.plan_coin in ("trace", "trace_hash"):
             if p <= 0.0 or self._plan_u(req) >= p:
@@ -878,13 +927,13 @@ class BudgetSampler(Sampler):
             return False, p, "share"
         keep, p2, reason = self._share_spend(span, req, p, "plan")
         if keep:
-            self._sh_spent_ord[svc] = self._sh_spent_ord.get(svc, 0) + 1
+            self._sh_spent_ord[svc] = self._sh_spent_ord.get(svc, 0) + c
         return keep, p2, reason
 
     def _share_weights(self, svcs: list[str]) -> dict[str, float]:
         split = self.cfg.budget_split
         if split == "volume":
-            w = {s: max(0.0, self.N_exp.get(s, 0.0)) for s in svcs}
+            w = {s: max(0.0, (self._sh_nb_exp if self._ub else self.N_exp).get(s, 0.0)) for s in svcs}
         elif split == "slo":
             acc: dict[str, list] = {}
             for (route, cls, s), bv in (self.cal.b.items() if self.calibrated else ()):
@@ -904,7 +953,7 @@ class BudgetSampler(Sampler):
         """The period's bookkeeping against the shares (saving, overdraft) and the next period's shares, lending,
         allowances, miss cutoffs and ordinary rates."""
         cfg, v_star, a = self.cfg, self.ctx.v_star, self.cfg.rate_ewma
-        D, F = cfg.borrow_periods, cfg.borrow_floor
+        D, F = cfg.borrow_periods, cfg.borrow_floor * self._per_span
         save = cfg.borrow in ("save", "across+save")
         across = cfg.borrow in ("across", "across+save", "across+overdraft")
         over_ok = cfg.borrow in ("overdraft", "across+overdraft")
@@ -913,10 +962,11 @@ class BudgetSampler(Sampler):
         # this period's allowances, for the record (base, lent, borrowed, extra for outliers, ordinary allowance)
         cur = {s: (self._sh_base.get(s, 0.0), self._sh_lent.get(s, 0.0), self._sh_alloc.get(s, 0.0), self._sh_extra.get(s, 0.0),
                    self._sh_ord.get(s, 0.0)) for s in svcs}
-        roots = self._kept_by_reason.get("root", 0) + self._kept_by_reason.get("late_root", 0)
+        kr = self._kept_b if self._ub else self._kept_by_reason
+        roots = kr.get("root", 0) + kr.get("late_root", 0)
         self._sh_root_exp = float(roots) if self._sh_root_exp is None else (1 - a) * self._sh_root_exp + a * roots
         common = cfg.record_charge == "common"
-        parents = self._kept_by_reason.get("parent", 0)
+        parents = kr.get("parent", 0)
         self._sh_par_exp = float(parents) if self._sh_par_exp is None else (1 - a) * self._sh_par_exp + a * parents
         for s in svcs:
             d, n = self._sh_dem.get(s, 0), self._sh_seen_ord.get(s, 0)
@@ -1009,7 +1059,16 @@ class BudgetSampler(Sampler):
             # outliers first: if last period's non-error outliers would not fit what the outliers have, keep the largest misses
             o_room = (base[s] if cfg.lend_outliers_first else base[s] - lent[s]) + extra - ordv - self._sh_err.get(s, 0)
             misses = sorted(self._sh_miss.get(s, []), reverse=True)
-            k = int(o_room)
+            if self._ub:                                # bytes: the largest misses whose bytes fit the room
+                k, room_left = 0, o_room
+                for _, mb in misses:
+                    if mb > room_left:
+                        break
+                    room_left -= mb
+                    k += 1
+                misses = [m for m, _ in misses]
+            else:
+                k = int(o_room)
             if k >= len(misses):
                 self._sh_cut[s] = 0.0
             elif k <= 0:
@@ -1043,6 +1102,8 @@ class BudgetSampler(Sampler):
     def on_count_record(self, service: str, host: str, n: int) -> None:
         """An in-service filter's count record at a period's end: n ordinary spans of the service it dropped since its last
         report; they count as seen by the service and its host (the plan rates and the host pools)."""
+        if self._ub:
+            raise ValueError("unit bytes: a count record carries no sizes")
         self._spans_svc[service] = self._spans_svc.get(service, 0) + n
         self._spans_host[host] = self._spans_host.get(host, 0) + n
         self._svc_host[service] = host
@@ -1058,11 +1119,13 @@ class BudgetSampler(Sampler):
         self._svc_host[span.service] = span.host
         if span.parent_idx < 0:
             self._spans_svc[span.service] = self._spans_svc.get(span.service, 0) + span.dropped_before
+            self._seen_bytes(span, span.dropped_before)
             out = self._decide_root(span, req)
             if self.cfg.records != "none":
                 self._close_request(span, req, out[0])
             return out
         self._spans_svc[span.service] = self._spans_svc.get(span.service, 0) + 1 + span.dropped_before
+        self._seen_bytes(span, 1 + span.dropped_before)
         out = self._decide_span(span, req)
         if self.cfg.records != "none":
             if out[0]:
@@ -1098,19 +1161,21 @@ class BudgetSampler(Sampler):
                 if taken:
                     out = (False, p, "plan_coin")
                 else:
+                    c = self._price(span, "plan")
                     if cfg.budget_scope == "local":
                         b = req.budget_by_host.get(span.host, req.budget0)
                         ok = b > 0
                         if ok:
-                            req.budget_by_host[span.host] = b - 1
+                            req.budget_by_host[span.host] = b - c
                     else:
                         ok = req.budget > 0
                         if ok:
-                            req.budget -= 1
+                            req.budget -= c
                     if not ok:
                         out = (False, p, "budget")
                     else:
-                        self._cli_kept += 1
+                        self._pay(span, "client", c)
+                        self._cli_kept += c
                         self._kept_total += 1
                         self._kept_by_reason["client"] = self._kept_by_reason.get("client", 0) + 1
                         out = (True, p, "plan")
@@ -1147,8 +1212,8 @@ class BudgetSampler(Sampler):
         if not root_kept and (root.children or root.interior):
             cands = cands + [root]
         if (req.kept_n > 0 or root_kept) and cands:
-            c = self.cfg.ckpt_record_cost
             for sp in cands:
+                c = entry_bytes(sp, "ckpt_record") if self._ub else self.cfg.ckpt_record_cost
                 self._releases.append((sp.idx, True, 1.0, "ckpt_record"))
                 if self.cfg.budget_split != "pool":
                     if self.cfg.record_charge == "service":
@@ -1256,8 +1321,8 @@ class BudgetSampler(Sampler):
                 u = (K / R) / self.B                       # measured utilisation of the issued budget
                 b_raw = v_star / (self.R_exp * u)
             else:
-                b_raw = cfg.b_max
-            b_raw = min(cfg.b_max, max(cfg.b_min, b_raw))
+                b_raw = cfg.b_max * self._per_span
+            b_raw = min(cfg.b_max * self._per_span, max(cfg.b_min * self._per_span, b_raw))
             self.B = (1 - cfg.alpha) * self.B + cfg.alpha * b_raw
         total_host = sum(self._spans_host.values())
         if total_host and not cfg.unbounded:
@@ -1283,6 +1348,10 @@ class BudgetSampler(Sampler):
         if cfg.records != "none" or cfg.parent_record:
             rc = self._rec_cost
             self.rec_exp = float(rc) if self.rec_exp is None else (1 - cfg.rate_ewma) * self.rec_exp + cfg.rate_ewma * rc
+        if self._ub:
+            for svc, nb in self._bytes_svc.items():
+                prev = self._sh_nb_exp.get(svc)
+                self._sh_nb_exp[svc] = nb if prev is None else (1 - cfg.rate_ewma) * prev + cfg.rate_ewma * nb
         if cfg.budget_split != "pool":                  # the client keeps (outside the shares) come off V* before the split
             ck = float(self._cli_kept)
             self._sh_cli_exp = ck if self._sh_cli_exp is None else (1 - cfg.rate_ewma) * self._sh_cli_exp + cfg.rate_ewma * ck
