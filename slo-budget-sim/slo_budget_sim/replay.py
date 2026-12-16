@@ -83,7 +83,7 @@ class RunResult:
     def full_mask(self) -> np.ndarray:
         """Spans kept in full (root records excluded)."""
         m = np.zeros(self.n_spans, dtype=bool)
-        full = np.fromiter((r not in ("root_record", "ckpt_record", "parent_record") for r in self.kept_reason), dtype=bool, count=len(self.kept_reason))
+        full = np.fromiter((r not in ("root_record", "ckpt_record", "parent_record", "client_record") for r in self.kept_reason), dtype=bool, count=len(self.kept_reason))
         m[self.kept_idx[full]] = True
         return m
 
@@ -108,6 +108,8 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
     if unit == "bytes" and not wire:
         raise ValueError("a sampler in bytes needs a corpus with wire sizes")
     paid: set[int] = set()              # wire: the SDK batches whose framing an admitted entry carried
+    wire_fn = getattr(sampler, "wire_bytes", None)    # a sampler's own entry forms: (bytes, SDK batch or -1)
+    tier_fn = getattr(sampler, "cap_tier", None)      # two limits: tier 1 up to V*, tier 2 up to the cap (one running total)
 
     events = []
     for s in spans:
@@ -136,7 +138,7 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
 
     def record(idx: int, p: float, reason: str, per: int, when: float, cost: float, nb: float) -> None:
         nonlocal cost_in_period
-        if reason not in ("ckpt_record", "parent_record"):          # a record is bridge data, not a kept span
+        if reason not in ("ckpt_record", "parent_record", "client_record"):          # a record is bridge data, not a kept span
             kept_flag[idx] = 1
         kept_idx.append(idx)
         kept_p.append(p)
@@ -151,11 +153,11 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
         st.bytes_post += nb
 
     def admit(idx: int, p: float, reason: str, per: int, when: float) -> None:
-        cost = record_cost if reason == "root_record" else (ckpt_cost if reason in ("ckpt_record", "parent_record") else 1.0)
+        cost = record_cost if reason == "root_record" else (ckpt_cost if reason in ("ckpt_record", "parent_record", "client_record") else 1.0)
         s = spans[idx]
         if wire:
-            nb = entry_bytes(s, reason)
-            first = s.batch >= 0 and s.batch not in paid
+            nb, bid = wire_fn(s, reason) if wire_fn is not None else (entry_bytes(s, reason), s.batch)
+            first = bid >= 0 and bid not in paid
             if first:
                 nb += s.frame
         else:
@@ -165,14 +167,15 @@ def replay(corpus: Corpus, sampler: Sampler, v_star: float, cap: float, seed: in
         st.kept_pre += 1
         st.cost_pre += cost
         st.bytes_pre += nb
-        if cost_in_period + cost > cap + 1e-9:          # the collector admits at most `cap` span units (bytes) per period
+        lim = cap if tier_fn is None or tier_fn(s, reason) != 1 else v_star
+        if cost_in_period + cost > lim + 1e-9:          # the collector admits at most `cap` span units (bytes) per period
             st.dropped["cap"] = st.dropped.get("cap", 0) + 1
             drop_reason[idx] = "cap:" + reason       # what the span would have been kept for
         else:
             record(idx, p, reason, per, when, cost, nb)
             if first:
-                paid.add(s.batch)
-            if reason not in ("ckpt_record", "parent_record"):          # the full span of a record stays dropped
+                paid.add(bid)
+            if reason not in ("ckpt_record", "parent_record", "client_record"):          # the full span of a record stays dropped
                 drop_reason[idx] = ""
 
     def finalize(per: int) -> None:

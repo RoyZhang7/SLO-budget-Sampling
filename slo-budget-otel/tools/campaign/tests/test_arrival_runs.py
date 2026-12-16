@@ -105,7 +105,17 @@ def test_render_own_measure():
     assert render("--arm", "chosen", OWN_MEASURE="within_service").returncode != 0          # without the arrivals it would silently be handler
     plain = render("--arm", "chosen")
     assert plain.returncode == 0 and "own_measure" not in plain.stdout and "arrival" not in plain.stdout
-    assert render("--arm", "head", "--arrival", "PIN").returncode != 0
+    assert render("--arm", "head", "--arrival", "PIN", "--no-tee").returncode != 0     # without the tee nothing could stamp for head
+    # (2026-12-14) head and tail with the tee: the stamp on the shadow branch only, so the sampler sees the stock spans
+    for arm in ("head", "tail"):
+        cfg = render("--arm", arm, "--arrival", "PIN", "--print", "tee").stdout
+        assert cfg.count("slobudgetarrival:") == 1 and "traces/agent:" in cfg and "traces/shadow:" in cfg
+        agent_pipe = cfg.split("traces/agent:")[1].split("traces/shadow:")[0]
+        assert "processors" not in agent_pipe and "exporters: [otlp/agent]" in agent_pipe
+        assert "processors: [slobudgetarrival]" in cfg.split("traces/shadow:")[1]
+        full = render("--arm", arm, "--arrival", "PIN")
+        assert full.returncode == 0 and "arrival_table: PIN" in full.stdout and full.stdout.count("capabilities: {add: [BPF]}") == 1
+        assert render("--arm", arm).stdout.count("slobudgetarrival") == 0
     assert "own_measure" not in render("--arm", "head", OWN_MEASURE="within_service").stdout
 
 

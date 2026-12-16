@@ -81,6 +81,14 @@ shadow_stop() {
 }
 restore() {
     shadow_stop
+    if [ "$SCENARIO" = net_delay ]; then          # (2026-12-14) the netem band removed, and checked to be gone
+        for _try in 1 2 3; do       # (review 2026-12-14) up to 3 tries; sanity fails the run without 'clear ok'
+            NETDELAY_PORTS=${NETDELAY_PORTS:-} "$MOD/tools/hog/netdelay.sh" clear "${NETDELAY_TARGET:-${TGT_NET_DELAY:-socialgraph}}" > "$RD/netdelay-clear.log" 2>&1
+            grep -q "^clear ok" "$RD/netdelay-clear.log" && break
+            cp "$RD/netdelay-clear.log" "$RD/netdelay-clear.try$_try.log"; sleep 5
+        done
+        log "$(head -1 "$RD/netdelay-clear.log")"
+    fi
     kubectl replace -f "$STOCK_DS_FILE" >> "$RD/run.log" 2>&1
     kubectl rollout status ds/$AGENT_DS --timeout=300s >> "$RD/run.log" 2>&1
     kubectl delete deploy/slobudget-central svc/slobudget-central cm/slobudget-central-config cm/slobudget-callgraph \
@@ -176,7 +184,7 @@ kubectl rollout status deploy/slobudget-central --timeout=180s >> "$RD/run.log" 
 kubectl rollout status ds/$AGENT_DS --timeout=300s >> "$RD/run.log" 2>&1 || fail "agents did not roll"
 sleep 15
 NREADY=$(kubectl get pods -l io.kompose.service=$AGENT_DS --no-headers | grep -c Running)
-[ "$NREADY" = 3 ] || fail "agents running: $NREADY"
+[ "$NREADY" = "${AGENTS_N:-3}" ] || fail "agents running: $NREADY (expected ${AGENTS_N:-3})"   # (2026-12-15) AGENTS_N: 4 with a copy on node-4
 if [ "$ARRIVAL" = 1 ]; then
     kubectl rollout status ds/slobudget-arrival --timeout=120s >> "$RD/run.log" 2>&1 || arrival_fail "arrivald did not come up"
     python3 "$MOD/tools/overhead/arrival_check.py" > "$RD/arrival-check.txt" 2>&1 || arrival_fail "arrival: $(tail -1 "$RD/arrival-check.txt")"
@@ -201,10 +209,26 @@ case "$SCENARIO" in
     late_everywhere) FAULT_TARGET=all; FAULT_AT=240; FAULT_MODE=${LATE_EVERYWHERE_MODE:-spin} ;;
     bursty) BURST_AT=360 ;;
     bursty3) BURST_AT="120 300 480" ;;   # three identical bursts: the same load level recurs (the table indexed by arrival rate)
+    two_faults) FAULT_TARGET=$TGT_TWO_FAULTS; FAULT_AT=240; CULPRIT=None; CULPRITS=$CUL_TWO_FAULTS; FAULT_MODE=burn ;;   # (2026-12-14)
+    net_delay) FAULT_TARGET=${NETDELAY_TARGET:-$TGT_NET_DELAY}; FAULT_AT=240; CULPRIT="\"${NETDELAY_CULPRIT:-$CUL_NET_DELAY}\""; FAULT_MODE=netem ;;   # (2026-12-14; 2026-12-15: target from the line)
     *) fail "unknown scenario $SCENARIO" ;;
 esac
-LEVEL=""; FEXTRA=""; FAULT_LIMIT=""; DUTY=""
-if [ -n "$FAULT_TARGET" ]; then   # the fault size, before the load starts (a failure here leaves no load behind)
+LEVEL=""; FEXTRA=""; FAULT_LIMIT=""; DUTY=""; PARTS=""
+if [ "$SCENARIO" = two_faults ]; then   # (2026-12-14) each target at its own calibrated burn size
+    for tg in $FAULT_TARGET; do
+        TU=$(echo "$tg" | tr '-' '_' | tr a-z A-Z)
+        v=BURN_THREADS_$TU; th=${!v:-}; v=BURN_LIMIT_$TU; li=${!v:-}
+        [ -n "$th" ] && [ -n "$li" ] || fail "no burner size for $tg in faults.env"
+        PARTS="$PARTS $tg:$th:$li"
+    done
+    LEVEL=$(echo $PARTS | tr ' ' '+'); FAULT_LIMIT=$LEVEL
+elif [ "$SCENARIO" = net_delay ]; then  # (2026-12-14) the netem band prepared before the load, with no delay yet
+    [ -n "${NETEM_SPEC:-}" ] && [ -n "${NETDELAY_PORTS:-}" ] || fail "net_delay needs NETEM_SPEC and NETDELAY_PORTS"
+    LEVEL=$NETEM_SPEC
+    NETDELAY_PORTS=$NETDELAY_PORTS "$MOD/tools/hog/netdelay.sh" prep "$FAULT_TARGET" > "$RD/netdelay-prep.log" 2>&1
+    grep -q "^prep ok" "$RD/netdelay-prep.log" || fail "netdelay prep: $(head -1 "$RD/netdelay-prep.log")"
+    log "$(head -1 "$RD/netdelay-prep.log")"
+elif [ -n "$FAULT_TARGET" ]; then   # the fault size, before the load starts (a failure here leaves no load behind)
     if [ "$FAULT_TARGET" = all ]; then LEVEL=$FAULT_LEVEL_ALL; else LEVEL=$(eval echo "\$FAULT_LEVEL_$(echo "$FAULT_TARGET" | tr '-' '_' | tr a-z A-Z)"); fi
     DUTY=""; [ "$FAULT_TARGET" = all ] && DUTY=${FAULT_DUTY_ALL:-}       # spinner duty cycle (empty: 1.0)
     FEXTRA=$DUTY; FAULT_LIMIT=""
@@ -212,6 +236,9 @@ if [ -n "$FAULT_TARGET" ]; then   # the fault size, before the load starts (a fa
         TU=$(echo "$FAULT_TARGET" | tr '-' '_' | tr a-z A-Z)
         v=BURN_THREADS_$TU; LEVEL=${!v:-}
         v=BURN_LIMIT_$TU; FAULT_LIMIT=${!v:-}
+        # (2026-12-15) the burn size from the queue line (faults.env is sourced after the environment and would override it)
+        [ -n "${BURN_THREADS_OVERRIDE:-}" ] && LEVEL=$BURN_THREADS_OVERRIDE
+        [ -n "${BURN_LIMIT_OVERRIDE:-}" ] && FAULT_LIMIT=$BURN_LIMIT_OVERRIDE
         [ -n "$LEVEL" ] && [ -n "$FAULT_LIMIT" ] || fail "no burner size for $FAULT_TARGET in faults.env"
         FEXTRA=$FAULT_LIMIT
     fi
@@ -229,7 +256,19 @@ FPID=""; BPID=""
 if [ -n "$FAULT_TARGET" ]; then
     ( python3 -c "import time; time.sleep(max(0, $T0 + $FAULT_AT + $DELTA - time.time()))"
       FS=$(python3 -c "import time; print(round(time.time(), 3))")
+      if [ "$SCENARIO" = two_faults ]; then        # (2026-12-14) one fault.sh per target, at once
+          : > "$RD/fault.log"
+          for part in $PARTS; do
+              IFS=: read -r tg th li <<< "$part"
+              "$MOD/tools/hog/fault.sh" burn "$tg" "$th" "$FAULT_FOR" "$li" >> "$RD/fault.log" 2>&1 &
+          done
+          wait
+      elif [ "$SCENARIO" = net_delay ]; then       # (2026-12-14) the delay for FAULT_FOR seconds, then zero (restore() removes it)
+          NETDELAY_PORTS=$NETDELAY_PORTS "$MOD/tools/hog/netdelay.sh" set "$FAULT_TARGET" "$NETEM_SPEC" > "$RD/fault.log" 2>&1
+          ( sleep "$FAULT_FOR"; NETDELAY_PORTS=$NETDELAY_PORTS "$MOD/tools/hog/netdelay.sh" zero "$FAULT_TARGET" >> "$RD/fault.log" 2>&1 ) &
+      else
       "$MOD/tools/hog/fault.sh" "$FAULT_MODE" "$FAULT_TARGET" "$LEVEL" "$FAULT_FOR" $FEXTRA > "$RD/fault.log" 2>&1
+      fi
       FA=$(python3 -c "import time; print(round(time.time(), 3))")
       echo "{\"start\": $FS, \"applied\": $FA, \"end\": $(python3 -c "print(round($FS + $FAULT_FOR, 3))"), \"mode\": \"$FAULT_MODE\", \"target\": \"$FAULT_TARGET\", \"level\": \"$LEVEL\", \"duty\": \"${DUTY:-1.0}\"}" > "$RD/fault.json"
     ) &
@@ -285,8 +324,12 @@ def load(n):
     return json.load(open(p)) if os.path.exists(p) else None
 fault = load("fault.json")
 if fault:
-    fault.update({"kind": "cpu-$FAULT_MODE", "culprit": $CULPRIT, "targets": ["$FAULT_TARGET".replace("-", "")],
+    fault.update({"kind": "net-delay" if "$FAULT_MODE" == "netem" else "cpu-$FAULT_MODE", "culprit": $CULPRIT,
+                  "targets": "$FAULT_TARGET".replace("-", "").split(), "culprits": "${CULPRITS:-}".split() or None,
+                  "netem_spec": "${NETEM_SPEC:-}" or None, "netdelay_ports": "${NETDELAY_PORTS:-}" or None,
                   "limit": "${FAULT_LIMIT:-}" or None, "extra_duty": "${FEXTRA:-}" if "$FAULT_MODE" == "spinf" else None})
+    if "${FAULT_NODE:-}":                        # (2026-12-15) the one node whose copy was faulted (FAULT_NODE); absent otherwise
+        fault["node"] = "${FAULT_NODE:-}"
 burst = load("burst.json")
 bp = os.path.join(rd, "bursts.jsonl")
 bursts = [json.loads(x) for x in open(bp) if x.strip()] if os.path.exists(bp) else None
@@ -312,19 +355,25 @@ except (OSError, ValueError):
     src = {}
 images.update({"source_commit": src.get("commit"), "source_tree": src.get("tree"), "source_dirty": src.get("dirty"),
                "source_synced": src.get("synced")})
-placement, placement_nodes = {}, {}
+placement, placement_nodes, placement_pods = {}, {}, {}
 for item in "$PLACEMENT".split():
     lab, _, node = item.partition("=")
     if lab.endswith("-service-$SUFFIX"):
         svc = lab[: -len("-service-$SUFFIX")].replace("-", "")
         placement[svc] = node
         placement_nodes.setdefault(svc, set()).add(node)
+        placement_pods.setdefault(svc, []).append(node)      # (2026-12-15) one entry per pod: a service on two nodes
+_cp = "${COPIED_SERVICE:-}".replace("-", "")
+if "${FAULT_NODE:-}" and _cp in placement:                   # (2026-12-15) the copied service's placement is its faulted copy's node
+    placement[_cp] = "${FAULT_NODE:-}"
 meta = {"run_id": "$RUN_ID", "arm": "$ARM", "variant": "$VARIANT" or None, "scenario": "$SCENARIO", "volume_frac": $VOL, "v_star": round($VOL * $SPANS_PER_PERIOD),
-        "cap": 1.25 * round($VOL * $SPANS_PER_PERIOD), "seed": $SEED, "slo_ms": json.loads('$SLO_JSON'), "period_s": 5, "margin": 0.1,
+        "cap": ${CAP_FACTOR:-1.25} * round($VOL * $SPANS_PER_PERIOD), "seed": $SEED, "slo_ms": json.loads('$SLO_JSON'), "period_s": 5, "margin": 0.1,
         "app": "$APP", "spans_per_period": $SPANS_PER_PERIOD,
         "t0": $T0, "t1": $T1, "delta_s": $DELTA, "fault": fault, "burst": burst, "bursts": bursts, "placement": placement,
         "threshold_classes": "pooled over classes (route|any): the central reads no class attribute",
         "placement_nodes": {k: sorted(v) for k, v in placement_nodes.items()},
+        **({"placement_pods": {k: sorted(v) for k, v in placement_pods.items()},     # (2026-12-15) one service on two nodes only
+            "copies": {"service": _cp, "nodes": sorted(placement_pods.get(_cp, []))}} if _cp else {}),
         "arm_params": {"head_r": $VOL, "tail_p": $VOL, "tail_decision_wait_s": float("$TAIL_WAIT".rstrip("s")),
                        "tail_policy": "${TAIL_POLICY:-stock}", "tail_sps_factor": float("${TAIL_SPS_FACTOR:-1}"), "tail_alloc": "${TAIL_ALLOC:-10,50,40}",
                        "reservoir_shares": json.loads('$RESERVOIR_SHARES')},

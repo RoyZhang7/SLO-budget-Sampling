@@ -61,6 +61,32 @@ def q(x, p):
     return float(np.quantile(x, p)) if len(x) else math.nan
 
 
+def clock_correct(t, meta: dict, run_dir: str):
+    """(2026-12-15, standard in every replay) each node's clock offset against node-1, estimated from the run's own cross-node calls
+    (sloeval.clock), is taken out of its spans (start, end, arrival stamp) before the truths, the oracle and the replay's corpus are
+    built.  SLOBGT_CLOCK_OFFSETS = a JSON file {rid: {node: offset_us}}: a run in it takes those offsets instead (an37's file gives the
+    same figures); SLOBGT_CLOCK_CORRECT=0: no correction (the tables made before 2026-12-15).  What was applied: t.clock."""
+    if os.environ.get("SLOBGT_CLOCK_CORRECT", "1") == "0":
+        return t
+    from sloeval import clock
+    rid = os.path.basename(run_dir.rstrip("/"))
+    node, names = clock.span_nodes(t, meta)
+    path = os.environ.get("SLOBGT_CLOCK_OFFSETS")
+    offs = json.load(open(path)).get(rid) if path else None
+    if offs:
+        info = {"source": path, "offsets_us": offs}
+    else:
+        est = clock.estimate(t, meta, node, names)
+        offs = est["fit"]["offsets_us"]
+        info = {"source": "estimated", "offsets_us": offs, "asymmetry_us": est["fit"]["asymmetry_us"],
+                "largest_residual_us": max((abs(x) for x in est["fit"]["residuals_us"]), default=None),
+                "method": est["fit"]["method"], "flagged": {k: est["pairs"][k]["impossible"] for k in est["flagged"]}}
+    t = clock.apply(t, node, names, offs)
+    t.clock = info
+    print(f"clock {rid}: " + ", ".join(f"{k} {v:+.1f} us" for k, v in sorted(offs.items())) + f" ({info['source']})", file=sys.stderr)
+    return t
+
+
 def load(run_dir: str, sim: str):
     """shadow, export, oracle, truths and masks of a run (what evaluate.py builds before compute())"""
     meta = runinfo.load_meta(run_dir)
@@ -69,6 +95,7 @@ def load(run_dir: str, sim: str):
     cg = local_cg if os.path.exists(local_cg) else os.path.join(runinfo.DEPLOY, meta.get("callgraph") or "callgraph.json")
     graph = load_callgraph(cg, CallGraph)
     t = read_shadow(find(run_dir, "shadow.jsonl.zst", "shadow.jsonl.gz", "shadow.jsonl"))
+    t = clock_correct(t, meta, run_dir)                                         # (2026-12-15) every replay: the nodes' clocks
     kept = read_export(export_path(run_dir))
     kidx = join(t, kept)
     ok = kidx >= 0
@@ -301,6 +328,12 @@ def corpus_from_table(r, name: str, clients: bool = True, real_trace_ids: bool =
     pidx = t.pidx if getattr(t, "pidx", None) is not None else None
     base_ns = int(math.floor(r["t0"] / r["P"]) * r["P"]) * 10 ** 9
     place = meta.get("placement") or {}
+    # an entry service on several nodes (wrk2api): each of its spans belongs to the node that served it, which the tracing
+    # library stamps as slo.root_host on every span of the request (meta placement names one node per service)
+    nodes = meta.get("placement_nodes") or {}
+    entry = {t.services[c] for c in np.unique(t.svc[t.is_root & r["pop"]])}
+    served = {sv for sv in entry if len(nodes.get(sv) or ()) > 1}
+    copied = (meta.get("copies") or {}).get("service")      # (2026-12-15) one non-entry service on two nodes (run_one COPIED_SERVICE)
     spans, rootlist = [], []
     for i, s in enumerate(S.tolist()):
         cli = bool(t.kind[s] == CLIENT)
@@ -309,7 +342,12 @@ def corpus_from_table(r, name: str, clients: bool = True, real_trace_ids: bool =
         # nearest server ancestor
         p = int(pidx[s]) if (clients and pidx is not None and pidx[s] >= 0 and new[pidx[s]] >= 0) else int(t.sparent[s])
         pi = int(new[p]) if p >= 0 else -1
-        host = place.get(svc) or (t.hosts[t.rhost[s]] if len(t.hosts) and t.rhost is not None and t.rhost[s] >= 0 else "node-1")
+        if copied and svc == copied and getattr(t, "rnode", None) is not None and len(t.rnode) and t.rnode[s] >= 0:
+            host = t.nodes[t.rnode[s]]                  # (2026-12-15) a copy of a non-entry service: its span's own node
+        elif svc in served and len(t.hosts) and t.rhost is not None and t.rhost[s] >= 0:
+            host = t.hosts[t.rhost[s]]
+        else:
+            host = place.get(svc) or (t.hosts[t.rhost[s]] if len(t.hosts) and t.rhost is not None and t.rhost[s] >= 0 else "node-1")
         route = t.routes[t.route[s]]
         if not route and 0 <= pi < len(spans):
             route = spans[pi].route

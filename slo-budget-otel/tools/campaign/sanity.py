@@ -14,6 +14,9 @@ The full check repeats all of it with the volume from the evaluation, plus the e
 size and the export's against what the central admitted.  A run with the arrival stamp: the share of the server spans with a
 parent whose arrival the program gave (a run under 97 % is a problem), with the misses by cause and the program's counters
 and time per run, per node, as notes.  A crash of the pre-check itself is a note, not a problem: the full check still runs.
+(2026-12-15) The full check also reports the nodes' clocks as notes (clock_check.py): per direction the share of the cross-node calls
+whose child starts before its parent or whose parent ends before its child, and each node's estimated offset; a 'clock flag' note when
+a direction exceeds 1 %.  A flag, not a problem: the queue goes on, and every replay corrects the offsets.
 """
 from __future__ import annotations
 
@@ -27,7 +30,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import arrival_stats  # noqa: E402
 
 SLOBUDGET_ARMS = ("chosen", "threshold", "keep-parent")
-VOLUME_SCENARIOS = ("steady", "saturated", "noisy_neighbour", "cascade", "cold_start")
+VOLUME_SCENARIOS = ("steady", "saturated", "noisy_neighbour", "cascade", "cold_start", "two_faults", "net_delay")   # (2026-12-14)
 VOLUME_RANGE = (0.6, 1.3)
 # the tail variants that are not capped at the collector (tail-so: uncapped; tail-rate: the stock policy's own rate limit): the
 # pre-check reports the admitted volume over the target but does not fail on it (user 2026-11-30; hot-fix on node-0 the same day)
@@ -35,6 +38,7 @@ VOLUME_REPORT_ONLY_VARIANTS = ("tail-so", "tail-rate")
 ARRIVAL_HIT = 0.95              # a node's
 EXPORT_MIN = 0.9                # of the spans the central admitted in the load's periods
 CLOCK_STEP = 0.001              # s
+CLOCK_TIMEOUT = 1800            # s: clock_check.py reads the shadow once more
 SENT_SPANS = re.compile(r"^otelcol_exporter_sent_spans_total\{([^}]*)\}\s+([0-9.eE+-]+)")
 
 
@@ -103,6 +107,66 @@ def arrival_notes(rd: str, meta: dict) -> list:
     return arrival_stats.lines(s) if s else []
 
 
+def copy_split(rd: str, meta: dict, svc: str) -> dict:
+    """(2026-12-15) one service on two nodes: each node's share of the service's server spans in the load, from the agents' per-period
+    'slobudget service' lines (spans_seen; PERIOD_DETAIL_LOG=1), agent-<node>.log"""
+    import glob
+    lo, hi = float(meta["t0"]) / 5.0, float(meta["t1"]) / 5.0
+    seen = {}
+    for p in glob.glob(os.path.join(rd, "agent-*.log")):
+        node = os.path.basename(p)[len("agent-"):-len(".log")]
+        n = 0
+        for line in open(p, errors="replace"):
+            if "slobudget service" not in line or f'"service": "{svc}"' not in line:
+                continue
+            try:
+                d = json.loads(line.rstrip("\n").split("\t")[-1])
+            except ValueError:
+                continue
+            if lo <= float(d.get("period", 0)) < hi:
+                n += int(d.get("spans_seen") or 0)
+        if n:
+            seen[node] = n
+    tot = sum(seen.values())
+    return {k: v / tot for k, v in seen.items()} if tot else {}
+
+
+def clock_notes(rd: str) -> list:
+    """(2026-12-15) the nodes' clocks, from clock_check.py under the simulator's venv (numpy): a 'clock flag' line when a direction
+    (the parent's node -> the child's) has more than 1 % impossible cross-node calls, each node's offset against node-1, and per
+    direction the calls and the impossible share.  Notes only; CLOCK_CHECK=0 skips it."""
+    if os.environ.get("CLOCK_CHECK", "1") == "0":
+        return []
+    import subprocess
+    py = os.environ.get("PY") or os.path.expanduser("~/slo-budget-sim/.venv/bin/python3")
+    if not os.path.exists(py):
+        py = sys.executable
+    try:
+        out = subprocess.run([py, os.path.join(os.path.dirname(os.path.abspath(__file__)), "clock_check.py"), rd],
+                             capture_output=True, text=True, timeout=CLOCK_TIMEOUT)
+        lines = out.stdout.strip().splitlines()
+        if out.returncode != 0 or not lines:
+            err = out.stderr.strip()[-300:].replace("\n", " | ")
+            return [f"the clock check failed and was ignored (rc {out.returncode}): {err}"]
+        est = json.loads(lines[-1])
+    except Exception as e:                                      # noqa: BLE001 - a defect of the check, not of the run
+        return [f"the clock check failed and was ignored: {type(e).__name__}: {e}"]
+    if est.get("error"):
+        return [f"clock check: {est['error']}"]
+    f, pairs, notes = est["fit"], est["pairs"], []
+    if est["flag"]:
+        notes.append("clock flag: " + ", ".join(f"{k} {100 * pairs[k]['impossible']:.1f} %" for k in est["flagged"])
+                     + f" of the cross-node calls are impossible (over {100 * est['flag_share']:.0f} %): the nodes' clocks differ")
+    offs = ", ".join(f"{k} {v:+.0f} us" for k, v in sorted(f["offsets_us"].items()) if k != f["ref"])
+    res = max((abs(x) for x in f["residuals_us"]), default=0.0)
+    asym = "-" if f["asymmetry_us"] is None else f"{f['asymmetry_us']:.0f} us"
+    notes.append(f"clock offsets against {f['ref']}: {offs or 'none'} (asymmetry {asym}, largest residual {res:.0f} us; {f['method']})")
+    for k, v in sorted(pairs.items()):
+        notes.append(f"clock {k}: {v['n']} cross-node calls, {100 * v['impossible']:.2f} % impossible (child starts first "
+                     f"{100 * v['child_starts_first']:.2f} %, parent ends first {100 * v['parent_ends_first']:.2f} %)")
+    return notes
+
+
 def run_checks(rd: str, meta: dict) -> list:
     """wrk2's result, the collectors' restarts and the fault or burst record."""
     probs = []
@@ -122,7 +186,27 @@ def run_checks(rd: str, meta: dict) -> list:
         probs.append("the burst was not recorded")
     if meta["scenario"] == "bursty3" and len(meta.get("bursts") or []) != 3:
         probs.append(f"bursty3 recorded {len(meta.get('bursts') or [])} of its 3 bursts")
+    cp = meta.get("copies")                         # (2026-12-15) one service on two nodes: each copy carries 0.40-0.60 of its spans
+    if cp and cp.get("service"):
+        sh = copy_split(rd, meta, cp["service"])
+        lo, hi = float(os.environ.get("SPLIT_LO", "0.40")), float(os.environ.get("SPLIT_HI", "0.60"))
+        if len(sh) < 2:
+            probs.append(f"copies: {cp['service']}'s split could not be read from the agents' logs ({sh})")
+        for node, x in sorted(sh.items()):
+            if not lo <= x <= hi:
+                probs.append(f"copies: {cp['service']} on {node} took {x:.2f} of its server spans (outside {lo}-{hi})")
+        if (meta.get("fault") or {}).get("node") and meta["fault"]["node"] not in sh:
+            probs.append(f"copies: the faulted node {meta['fault']['node']} has no spans of {cp['service']}")
     fl = os.path.join(rd, "fault.log")
+    ftxt = open(fl).read() if os.path.exists(fl) else ""
+    if meta["scenario"] == "two_faults" and ftxt.count("burn threads=") != len((meta.get("fault") or {}).get("targets") or [1, 1]):
+        probs.append(f"two_faults: {ftxt.count('burn threads=')} burn lines in fault.log, not one per target")
+    if meta["scenario"] == "net_delay":            # (2026-12-14) set, zeroed after the fault, removed after the run
+        cl = os.path.join(rd, "netdelay-clear.log")
+        if "set ok" not in ftxt or "zero ok" not in ftxt:
+            probs.append("net_delay: fault.log lacks 'set ok' or 'zero ok'")
+        if not os.path.exists(cl) or "clear ok" not in open(cl).read():
+            probs.append("net_delay: the netem band was not confirmed removed (netdelay-clear.log)")
     if os.path.exists(fl) and "failed" in open(fl).read():
         probs.append("fault injection failed on some container: " + open(fl).read().strip().replace("\n", " | ")[:300])
     return probs
@@ -226,6 +310,10 @@ def main() -> int:
             notes = arrival_notes(sys.argv[1], load_meta(sys.argv[1]))
         except (OSError, ValueError, KeyError):
             pass
+        try:                                                    # (2026-12-15) the nodes' clocks: notes and a flag, never a problem
+            notes += clock_notes(sys.argv[1])
+        except Exception as e:                                  # noqa: BLE001 - a defect of the check, not of the run
+            notes.append(f"the clock check failed and was ignored: {type(e).__name__}: {e}")
     print("OK" if not probs else "\n".join(probs))
     for n in notes:
         print("note: " + n)

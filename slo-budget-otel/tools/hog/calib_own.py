@@ -24,7 +24,7 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "eval"))
 from sloeval.oracle import build_oracle, import_sim, load_callgraph, lookup_arrays  # noqa: E402
-from sloeval.spans import SERVER, own_client, read_export_table  # noqa: E402
+from sloeval.spans import SERVER, _id64, own_client, read_export_table  # noqa: E402
 
 ROOT_SERVICE = "unknown_service:wrk2api_service_pb_es_proc"
 ROUTES_SLO = {"compose_post": 23.4}
@@ -71,6 +71,8 @@ def main() -> int:
     ap.add_argument("--callgraph", default=os.path.join(HERE, "..", "..", "deploy", "callgraph.json"))
     ap.add_argument("--root-service", default="unknown_service:wrk2api_service_pb_es_proc", help="the Jaeger service of the root spans (Hotel Reservation: unknown_service:frontend_service_hotel_pb_es_proc)")
     ap.add_argument("--slo-json", default='{"compose_post": 23.4}', help="route -> SLO ms for the own-time shares b (the over-SLO share uses the first route's)")
+    ap.add_argument("--slice", action="append", default=[], help="(2026-12-15) SVC=MS: also count SVC's server spans whose own time exceeds MS")
+    ap.add_argument("--copies", default="", help="(2026-12-15) SVC: one more entry per node, SVC@<node>, from the spans' process tag k8s.node.name")
     a = ap.parse_args()
     global ROOT_SERVICE, ROUTES_SLO, SLO_MS
     ROOT_SERVICE = a.root_service
@@ -106,6 +108,33 @@ def main() -> int:
             row["svc"][svc] = {"n": int(m.sum()), "own_p50": float(np.percentile(own[m], 50)), "own_p95": float(np.percentile(own[m], 95)),
                                "dur_p95": float(np.percentile(dur[m], 95)), "b_ms": b,
                                "over_b": float(np.mean(own[m] > B[m] * 1000)), "over_1.1b": float(np.mean(own[m] > 1.1 * B[m] * 1000))}
+        norm = lambda x: x.split(":", 1)[-1].replace("_service_pb_es_proc", "").replace("_", "").replace("-", "")  # noqa: E731
+        for spec in a.slice:                      # (2026-12-15) own time over a fixed slice
+            sv, ms = spec.split("=")
+            for s, svc in enumerate(t.services):
+                if norm(svc) == sv.replace("-", "") and svc in row["svc"]:
+                    m = srv & (t.svc == s)
+                    row["svc"][svc].update({"slice_ms": float(ms), "over_slice_n": int((own[m] > float(ms)).sum()), "over_slice": float(np.mean(own[m] > float(ms)))})
+        if a.copies:                              # (2026-12-15) a service on two nodes: one entry per node (Jaeger process tag k8s.node.name)
+            raw = json.load(open(os.path.join(a.run, f"traces-{tag}.json")))
+            node_of = {}
+            for tr in raw.get("data") or ():
+                pn = {pid: {x.get("key"): x.get("value") for x in (p.get("tags") or ())}.get("k8s.node.name") for pid, p in (tr.get("processes") or {}).items()}
+                for sp in tr.get("spans") or ():
+                    if pn.get(sp.get("processID")):
+                        node_of[_id64(sp.get("spanID", ""))] = pn[sp.get("processID")]
+            nodes = np.array([node_of.get(int(x), "") for x in t.sid], dtype=object)
+            for s, svc in enumerate(t.services):
+                if norm(svc) != a.copies.replace("-", ""):
+                    continue
+                for nd in sorted(set(nodes[srv & (t.svc == s)]) - {""}):
+                    m = srv & (t.svc == s) & (nodes == nd)
+                    if m.sum() < 20:
+                        continue
+                    e = {"n": int(m.sum()), "own_p50": float(np.percentile(own[m], 50)), "own_p95": float(np.percentile(own[m], 95)),
+                         "dur_p95": float(np.percentile(dur[m], 95)), "b_ms": float(np.nanmedian(B[m])) * 1000,
+                         "over_b": float(np.mean(own[m] > B[m] * 1000)), "over_1.1b": float(np.mean(own[m] > 1.1 * B[m] * 1000))}
+                    row["svc"][f"{svc}@{nd}"] = e
         if not base:
             base = {svc: v["own_p95"] for svc, v in row["svc"].items()}
         rows.append(row)

@@ -20,6 +20,7 @@ import (
 func TestRecordsOfInteriorSpansOfKeptTraces(t *testing.T) {
 	sink := new(consumertest.TracesSink)
 	cfg := testConfig(t)
+	cfg.Period = time.Hour // no period boundary (and counter reset) during the test: it reads the period's counters at its end
 	cfg.Sampler.Records, cfg.Sampler.Unbounded, cfg.Sampler.InitialPlanP = "interior_kept", true, 0 // no plan keeps: ordinary spans drop
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)

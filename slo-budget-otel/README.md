@@ -287,7 +287,13 @@ on node-0 as the deploy user; nothing needs root.
    non-2xx, collector restarts, the fault record, the agents' update versions,
    the admitted volume from the central's counters); a problem there or in the
    full check writes `$STAGE3/STOP`, which pauses the queue between runs (`touch
-   $STAGE3/STOP` does the same by hand).  Faults (`faults.env`,
+   $STAGE3/STOP` does the same by hand).  The full check also notes the nodes'
+   clocks (`clock_check.py`: per direction the share of the cross-node calls
+   whose child starts before its parent or whose parent ends before its child,
+   and each node's offset against node-1) with a `clock flag` note above 1 %; a
+   note, not a problem.  Every replay takes each node's offset out of its spans
+   (`tools/eval/analyses3.load`, `sloeval/clock.py`; `SLOBGT_CLOCK_CORRECT=0`
+   turns it off).  Faults (`faults.env`,
    `tools/hog/fault.sh`): saturated, cascade and cold_start burn CPU inside the
    target container under a CPU limit on that container (`burn`: `docker update
    --cpu-quota/--cpu-period`, then the spinner), so the fault stays in the

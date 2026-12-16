@@ -132,6 +132,9 @@ class SpanTable:
     arr_ebpf: np.ndarray = field(default=None, repr=False)    # bool
     rhost: np.ndarray = field(default=None, repr=False)       # int16 code into hosts (slo.root_host; "": none)
     hosts: list = field(default_factory=list)
+    # (2026-12-15) shadow only: the node of the span's process (resource k8s.node.name: a copy of a service on two nodes; -1: none)
+    rnode: np.ndarray = field(default=None, repr=False)       # int16 code into nodes
+    nodes: list = field(default_factory=list)
     # derived by finish()
     pidx: np.ndarray = field(default=None, repr=False)        # parent index (-1: root or parent missing)
     depth: np.ndarray = field(default=None, repr=False)       # bridge depth, else depth by parent chain
@@ -251,6 +254,7 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
     kind, err, bdepth = bytearray(), bytearray(), array("h")
     svc, cls, route, nm = array("i"), array("i"), array("i"), array("i")
     arrival, ebpf, rhost = array("q"), bytearray(), array("h")
+    rnode, rnodes = array("h"), _Codes()          # (2026-12-15) k8s.node.name per span
     nbytes, rec_nbytes, frame, tid64, lineno = array("i"), array("i"), array("i"), array("Q"), array("i")
     nblock = 0
     svcs, clss, routes, traces, nms, hosts = _Codes(), _Codes(), _Codes(), _Codes(), _Codes(), _Codes()
@@ -263,10 +267,13 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
         lines += 1
         obj = json.loads(line)
         for rs in obj.get("resourceSpans") or ():
-            sname = "unknown"
+            sname, nname = "unknown", ""
             for a in (rs.get("resource") or {}).get("attributes") or ():
                 if a.get("key") == "service.name":
                     sname = (a.get("value") or {}).get("stringValue", sname)
+                elif a.get("key") == "k8s.node.name":
+                    nname = (a.get("value") or {}).get("stringValue", "")
+            ncode = rnodes.code(nname) if nname else -1
             sc = svcs.code(norm_service(sname))
             rfr = otlpsize.resource_framing(rs)
             for ss in rs.get("scopeSpans") or rs.get("instrumentationLibrarySpans") or ():
@@ -316,6 +323,7 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
                     arrival.append(at)
                     ebpf.append(by_program)
                     rhost.append(hosts.code(host))
+                    rnode.append(ncode)
                     nbytes.append(otlpsize.span_entry_otlp(sp))
                     rec_nbytes.append(otlpsize.record_entry_otlp(sp))
                     frame.append(fr)
@@ -338,6 +346,7 @@ def read_shadow(path: str, default_route: str = DEFAULT_ROUTE) -> SpanTable:
         arrival=np.frombuffer(arrival, dtype=np.int64).copy() if len(arrival) else np.zeros(0, np.int64),
         arr_ebpf=np.frombuffer(bytes(ebpf), dtype=np.uint8).astype(bool),
         rhost=np.frombuffer(rhost, dtype=np.int16).copy() if len(rhost) else np.zeros(0, np.int16), hosts=hosts.names,
+        rnode=np.frombuffer(rnode, dtype=np.int16).copy() if len(rnode) else np.zeros(0, np.int16), nodes=rnodes.names,
         name=np.frombuffer(nm, dtype=np.int32).copy() if len(nm) else np.zeros(0, np.int32), names=nms.names,
         nbytes=np.frombuffer(nbytes, dtype=np.int32).copy() if len(nbytes) else np.zeros(0, np.int32),
         rec_nbytes=np.frombuffer(rec_nbytes, dtype=np.int32).copy() if len(rec_nbytes) else np.zeros(0, np.int32),

@@ -34,6 +34,11 @@ else
     PODS=$(kubectl get pods --no-headers -o custom-columns=N:.metadata.name -l "io.kompose.service=$TARGET-service-$SUFFIX")
 fi
 [ -n "$PODS" ] || { echo "no pods for $TARGET"; exit 1; }
+if [ -n "${FAULT_NODE:-}" ] && [ "$MODE" != clear ]; then     # (2026-12-15) one copy of a service on two nodes: only its pod on FAULT_NODE
+    [ "$TARGET" = all ] && { echo "FAULT_NODE with all: refused (failed)"; exit 2; }
+    PODS=$(kubectl get pods --no-headers -o custom-columns=N:.metadata.name -l "io.kompose.service=$TARGET-service-$SUFFIX" --field-selector "spec.nodeName=$FAULT_NODE")
+    [ -n "$PODS" ] || { echo "no pods for $TARGET on $FAULT_NODE (failed)"; exit 1; }
+fi
 # pod -> node and container id, once
 declare -A NODE CID
 for pod in $PODS; do

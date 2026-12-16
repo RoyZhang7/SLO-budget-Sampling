@@ -10,6 +10,10 @@ the last thing the node's stamping container (the tee where the collector pod ha
 is open.  With --traffic also: the program found ids and had no errors in its counters since it started, and of that container's
 newest ENOUGH lookups with a parent (whole period lines) at least HIT were answered by the program.
 Exits 1, the last line saying what is missing, when that does not hold within --wait seconds (at least two attempts).
+(2026-12-15 night, for a second application beside the first) The pods counted are every application's gRPC service pods on the node
+(this run's SUFFIX and NOT_GRPC_PREFIXES, and those of every apps/*.env), since arrivald attaches to each pod with a listener on the
+services' port, whichever application it belongs to.  The node's agent is the pod of this application's collector DaemonSet (AGENT_DS:
+the pod's owner, else its name <AGENT_DS>-<id>), not the first pod whose name starts with Social Network's otelcol-pb-es-ctr.
 """
 from __future__ import annotations
 
@@ -30,6 +34,7 @@ HIT = 0.95
 ENOUGH = 200                    # lookups to judge by: the newest periods that have as many (a load's last one can hold a few only)
 MISSES = ("no_table", "empty", "not_stored", "overwritten", "torn", "late")
 AGENT, TEE = os.environ.get("AGENT_DS", "otelcol-pb-es-ctr"), "tee"     # a campaign run's collector pod has the tee in front of the agent
+APPS_DIR = os.environ.get("APPS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "campaign", "apps"))
 
 
 def kubectl(*args: str) -> str:
@@ -46,17 +51,43 @@ def pods_of(doc: dict) -> list[dict]:
         if p["status"].get("phase") != "Running" or p["metadata"].get("deletionTimestamp"):
             continue
         cs = p["status"].get("containerStatuses") or []
+        owner = next(((o.get("kind"), o.get("name")) for o in p["metadata"].get("ownerReferences") or [] if o.get("controller")), None)
         out.append({"name": p["metadata"]["name"], "node": p["spec"].get("nodeName", ""), "containers": [c["name"] for c in p["spec"].get("containers") or []], "ready": bool(cs) and all(c.get("ready") for c in cs),
-                    "restarts": sum(c.get("restartCount", 0) for c in cs)})
+                    "restarts": sum(c.get("restartCount", 0) for c in cs), "owner": owner})
     return out
 
 
-def expected(pods: list[dict]) -> dict[str, int]:
+def grpc_apps() -> list[tuple[str, tuple]]:
+    """(suffix, prefixes of the service pods without a gRPC listener) of this run's application and of every apps/*.env"""
+    apps = [(SUFFIX, NOT_GRPC)]
+    try:
+        names = sorted(f for f in os.listdir(APPS_DIR) if f.endswith(".env"))
+    except OSError:
+        names = []
+    for f in names:
+        txt = open(os.path.join(APPS_DIR, f), encoding="utf-8").read()
+        s = re.search(r'^export SUFFIX=([^\s#"]+)', txt, re.M)
+        n = re.search(r'^export NOT_GRPC_PREFIXES="?([^"\s#]*)"?', txt, re.M)
+        if s and s.group(1) not in [a for a, _ in apps]:
+            apps.append((s.group(1), tuple(x for x in (n.group(1) if n else "").split(",") if x)))
+    return apps
+
+
+def expected(pods: list[dict], apps: list | None = None) -> dict[str, int]:
+    """per node, the pods arrivald attaches to: every application's gRPC service pods"""
+    apps = grpc_apps() if apps is None else apps
     out: dict[str, int] = {}
     for p in pods:
-        if f"-service-{SUFFIX}" in p["name"] and not p["name"].startswith(NOT_GRPC):
+        if any(f"-service-{sfx}" in p["name"] and not p["name"].startswith(ng) for sfx, ng in apps):
             out[p["node"]] = out.get(p["node"], 0) + 1
     return out
+
+
+def is_agent(p: dict) -> bool:
+    """this application's collector DaemonSet pod: by its owner where the pod names one, else by its name <AGENT_DS>-<id>"""
+    if p.get("owner"):
+        return p["owner"] == ("DaemonSet", AGENT)
+    return re.fullmatch(re.escape(AGENT) + r"-[a-z0-9]+", p["name"]) is not None
 
 
 def json_lines(log: str):
@@ -127,9 +158,11 @@ def problems(pods: list[dict], logs, now: float, traffic: bool) -> list[str]:
     bad = []
     for node, n in sorted(want.items()):
         loader = next((p for p in pods if p["name"].startswith("slobudget-arrival") and p["node"] == node), None)
-        agent = next((p for p in pods if p["name"].startswith("otelcol-pb-es-ctr") and p["node"] == node), None)
+        agent = next((p for p in pods if is_agent(p) and p["node"] == node), None)
         bad += loader_problems(node, loader, logs(loader["name"]) if loader else "", n, now, traffic)
-        bad += agent_problems(node, agent, logs(agent["name"], TEE if TEE in agent["containers"] else AGENT) if agent else "", traffic)
+        if agent:
+            c = TEE if TEE in agent["containers"] else (AGENT if AGENT in agent["containers"] or len(agent["containers"]) != 1 else agent["containers"][0])
+        bad += agent_problems(node, agent, logs(agent["name"], c) if agent else "", traffic)
     return bad
 
 

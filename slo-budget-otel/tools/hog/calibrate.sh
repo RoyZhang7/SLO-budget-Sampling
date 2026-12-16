@@ -44,7 +44,7 @@ for ph in "${PH[@]}"; do
 done
 echo "]" >> "$R/phases.json"
 sleep 20
-python3 tools/hog/calib_analyze.py "$R" | tee "$R/summary.txt"
+python3 tools/hog/calib_analyze.py "$R" ${JQ:+--jaeger "$JQ"} | tee "$R/summary.txt"     # (2026-12-15) JQ: this cluster's Jaeger
 PY=$HOME/slo-budget-sim/.venv/bin/python3
-[ -x "$PY" ] && nice -n 5 "$PY" tools/hog/calib_own.py "$R" | tee "$R/summary-own.txt"
+[ -x "$PY" ] && nice -n 5 "$PY" tools/hog/calib_own.py "$R" ${JQ:+--jaeger "$JQ"} ${CALIB_OWN_ARGS:-} | tee "$R/summary-own.txt"
 echo "$R"

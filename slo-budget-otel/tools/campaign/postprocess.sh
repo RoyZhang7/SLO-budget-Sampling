@@ -43,7 +43,7 @@ if [ -f "$MOD/tools/eval/gaps_run.py" ] && [ ! -s "$RD/gaps.json" ]; then   # St
     nice -n 5 "$PY" "$MOD/tools/eval/gaps_run.py" "$RD" > "$RD/gaps.log" 2>&1 || log "gaps failed: $(tail -1 "$RD/gaps.log")"
 fi
 [ -s "$RD/export.json" ] && nice -n 5 zstd -T8 -q -f "$RD/export.json" -o "$RD/export.json.zst" && rm -f "$RD/export.json"
-python3 "$MOD/tools/campaign/sanity.py" "$RD" > "$RD/sanity.txt" 2>&1
+PY="$PY" python3 "$MOD/tools/campaign/sanity.py" "$RD" > "$RD/sanity.txt" 2>&1     # PY: the venv for the clock check (2026-12-15)
 if [ "${SANITY:-1}" = 1 ] && ! grep -q '^OK' "$RD/sanity.txt"; then
     log "sanity check failed: $(head -5 "$RD/sanity.txt" | tr '\n' ' ')"
     echo "$(basename "$RD"): $(head -3 "$RD/sanity.txt" | tr '\n' ' ')" >> "$STAGE3/STOP"

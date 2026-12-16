@@ -400,8 +400,21 @@ service:
 """
 
 
-def tee_config(shadow: str, arrival: str = "") -> str:
-    if arrival:         # one pipeline: every span is stamped once, and the agent and the shadow get the same stamp
+def tee_config(shadow: str, arrival: str = "", shadow_only: bool = False) -> str:
+    if arrival and shadow_only:     # (2026-12-14) head and tail: the stamp on the shadow branch only; the sampler sees the stock spans
+        procs = f"""processors:
+  slobudgetarrival:
+    arrival_table: {arrival}
+"""
+        pipes = """    traces/agent:
+      receivers: [otlp]
+      exporters: [otlp/agent]
+    traces/shadow:
+      receivers: [otlp]
+      processors: [slobudgetarrival]
+      exporters: [otlp/shadow]
+"""
+    elif arrival:       # one pipeline: every span is stamped once, and the agent and the shadow get the same stamp
         procs = f"""processors:
   slobudgetarrival:
     arrival_table: {arrival}
@@ -459,6 +472,11 @@ service:
 {pipes}"""
 
 
+# (2026-12-15) one service on two nodes, node-4 included: the agent and arrival DaemonSets tolerate node-4's taint; unset, unchanged
+TOL_EXCLUDED = ("      tolerations:\n        - {key: slobgt/excluded, operator: Exists, effect: NoSchedule}\n"
+                if os.environ.get("TOLERATE_EXCLUDED") == "1" else "")
+
+
 def arrival_daemonset(image: str, pin: str, slots: int) -> str:
     """arrivald on every app node: loads the arrival program and keeps it at the service pods' interfaces."""
     return f"""apiVersion: apps/v1
@@ -473,7 +491,7 @@ spec:
     metadata:
       labels: {{app: slobudget-arrival}}
     spec:
-      hostPID: true
+{TOL_EXCLUDED}      hostPID: true
       terminationGracePeriodSeconds: 20
       containers:
         - name: arrivald
@@ -530,15 +548,15 @@ def main() -> int:
     v_star = round(a.volume * SPANS_PER_PERIOD * (a.rate / 100))
     tee = not a.no_tee
     agent_port = 4319 if tee else 4317
-    if a.arrival and a.arm not in SLOBUDGET_ARMS:
-        raise SystemExit("--arrival: the agent of the SLO-budget arms reads the table")
+    if a.arrival and a.arm not in SLOBUDGET_ARMS and not tee:     # (2026-12-14) with the tee, head and tail get a shadow-only stamp
+        raise SystemExit("--arrival without the tee: only the agent of the SLO-budget arms reads the table")
     if os.environ.get("OWN_MEASURE") == "within_service" and a.arm in SLOBUDGET_ARMS and not a.arrival:
         raise SystemExit("OWN_MEASURE=within_service needs --arrival: without the arrivals it is the handler's own time")
     agent = agent_config(a.arm, a.volume, v_star, a.seed, agent_port, json.loads(a.shares), "" if tee else a.arrival)
     central = central_config(a.arm, a.volume, v_star, a.seed, a.tail_wait, not a.no_capgate, a.cap_factor, a.tail_policy, a.lean,
                              tail_sps_factor=a.tail_sps_factor, tail_alloc=a.tail_alloc)
     if a.print:
-        sys.stdout.write({"agent": agent, "central": central, "tee": tee_config(a.shadow, a.arrival)}[a.print])
+        sys.stdout.write({"agent": agent, "central": central, "tee": tee_config(a.shadow, a.arrival, shadow_only=a.arm not in SLOBUDGET_ARMS)}[a.print])
         return 0
     docs = [configmap("slobudget-central-config", "slobudget-central", "config.yaml", central),
             configmap("slobudget-callgraph", "slobudget-central", "callgraph.json", pathlib.Path(a.callgraph).read_text())]
@@ -600,7 +618,7 @@ spec:
             raise SystemExit("reservoir needs --ttable")
         docs.append(configmap("slobudget-ttable", "slobudget-agent", "ttable.json", pathlib.Path(a.ttable).read_text()))
     if tee:
-        docs.append(configmap("slobudget-tee-config", "slobudget-agent", "config.yaml", tee_config(a.shadow, a.arrival)))
+        docs.append(configmap("slobudget-tee-config", "slobudget-agent", "config.yaml", tee_config(a.shadow, a.arrival, shadow_only=a.arm not in SLOBUDGET_ARMS)))
     docs.append("""apiVersion: v1
 kind: Service
 metadata:
@@ -664,7 +682,7 @@ spec:
         io.kompose.service: {AGENT_DS}
         slobudget: agent
     spec:
-      containers:
+{TOL_EXCLUDED}      containers:
 {tee_c}        - name: {AGENT_DS}
           image: {a.image}
           imagePullPolicy: IfNotPresent

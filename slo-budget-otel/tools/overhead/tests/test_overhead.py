@@ -71,6 +71,38 @@ def test_what_is_missing(logs, says):
     assert len(bad) == 1 and says in bad[0]
 
 
+def test_hotel_beside_social_network(monkeypatch):
+    """(2026-12-15 night) a Hotel run with Social Network's pods still up: arrivald attaches to both applications' gRPC pods, and the
+    node's agent is Hotel's collector pod, not Social Network's"""
+    monkeypatch.setattr(ac, "AGENT", "otelcol-hotel-pb-es-ctr")
+    monkeypatch.setattr(ac, "SUFFIX", "hotel-pb-es-ctr")
+    monkeypatch.setattr(ac, "NOT_GRPC", ("frontend-",))
+    hc = ("otelcol-hotel-pb-es-ctr",)
+    doc = {"items": [pod("composepost-service-pb-es-ctr-1", "node-1"), pod("wrk2api-service-pb-es-ctr-x", "node-1"),
+                     pod("rate-service-hotel-pb-es-ctr-1", "node-1"), pod("frontend-service-hotel-pb-es-ctr-1", "node-1"),
+                     pod("geo-service-hotel-pb-es-ctr-1", "node-2"), pod("slobudget-arrival-a", "node-1"), pod("slobudget-arrival-b", "node-2"),
+                     pod("otelcol-pb-es-ctr-a", "node-1"), pod("otelcol-hotel-pb-es-ctr-h1", "node-1", containers=hc),
+                     pod("otelcol-hotel-pb-es-ctr-h2", "node-2", containers=hc)]}
+    assert ac.expected(ac.pods_of(doc)) == {"node-1": 2, "node-2": 1}
+    read = []
+
+    def of(p, c=None):
+        read.append((p, c))
+        return {"slobudget-arrival-a": line(2), "slobudget-arrival-b": line(1)}.get(p, AGENT)
+    assert ac.problems(ac.pods_of(doc), of, NOW, True) == []
+    assert ("otelcol-hotel-pb-es-ctr-h1", "otelcol-hotel-pb-es-ctr") in read and all(p != "otelcol-pb-es-ctr-a" for p, _ in read)
+
+
+def test_the_agent_is_the_daemonsets_pod():
+    d = pod("otelcol-pb-es-ctr-zz", "node-1")
+    d["metadata"]["ownerReferences"] = [{"kind": "DaemonSet", "name": "other", "controller": True}]
+    p = ac.pods_of({"items": [d]})[0]
+    assert p["owner"] == ("DaemonSet", "other") and not ac.is_agent(p)
+    p["owner"] = ("DaemonSet", "otelcol-pb-es-ctr")
+    assert ac.is_agent(p)
+    assert not ac.is_agent({"name": "otelcol-hotel-pb-es-ctr-ab", "owner": None})     # a Social Network run: not Hotel's collector
+
+
 def test_campaign_run_with_a_tee():
     doc = copy.deepcopy(DOC)
     for p in doc["items"]:

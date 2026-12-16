@@ -40,6 +40,10 @@ for d in $SVCS; do kubectl rollout restart "$d" > /dev/null; done
 kubectl rollout restart "ds/wrk2api-service-$SUFFIX" > /dev/null
 for d in $SVCS; do kubectl rollout status "$d" --timeout=240s | tail -1; done
 kubectl rollout status "ds/wrk2api-service-$SUFFIX" --timeout=240s | tail -1
+if [ -n "${RESEED_RESTART_LAST:-}" ]; then     # (2026-12-15) restarted after every other service, so it resolves both copies of its callee
+    kubectl rollout restart "deploy/$RESEED_RESTART_LAST-service-$SUFFIX" > /dev/null
+    kubectl rollout status "deploy/$RESEED_RESTART_LAST-service-$SUFFIX" --timeout=240s | tail -1
+fi
 sleep 10
 echo "== seed (register + follow, as the profile does; $PY)"
 if ! ( cd "$SEED_DIR" && "$PY" "$SEED_PY" --ip 10.10.1.1 --port "$NP" 2>&1 | tail -3 ); then
